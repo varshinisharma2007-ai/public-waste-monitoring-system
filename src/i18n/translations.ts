@@ -80,7 +80,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     citizenZoneLabel: 'Area / Zone',
     citizenLocationLabel: 'Waste Location Address',
     citizenLocationPh: 'Enter street, landmark, or detect GPS coordinates',
-    citizenDetectGps: 'Detect Current Location',
+    citizenDetectGps: 'Detect My Current Location',
     citizenDetectingGps: 'Detecting GPS...',
     citizenDescLabel: 'Details / Description',
     citizenDescPh: 'Describe waste volume or site access notes...',

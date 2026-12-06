@@ -164,7 +164,7 @@ function resolveSessionUser(req: Request): { user: DbUser | null; tokenHash: str
     .prepare(`
       SELECT u.* FROM sessions s
       JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1 AND u.approval_status = 'approved'
+      WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1 AND LOWER(COALESCE(u.approval_status, 'approved')) = 'approved'
     `)
     .get(tokenHash, now) as unknown as DbUser | undefined;
   if (!row) return { user: null, tokenHash: null };
@@ -188,7 +188,19 @@ function requireAuth(roles?: Array<'citizen' | 'collector' | 'admin'>) {
   };
 }
 
-function issueSession(user: DbUser, res: Response): string {
+function getSessionCookieOptions(req: Request, includeMaxAge = true) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const isHttps = req.secure || forwardedProto === 'https';
+  return {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
+    ...(includeMaxAge ? { maxAge: SESSION_DURATION_MS } : {}),
+  };
+}
+
+function issueSession(user: DbUser, req: Request, res: Response): string {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashValue(rawToken);
   const now = Date.now();
@@ -197,13 +209,7 @@ function issueSession(user: DbUser, res: Response): string {
     VALUES (?, ?, ?, ?)
   `).run(tokenHash, user.id, now + SESSION_DURATION_MS, now);
 
-  res.cookie('sw_session', rawToken, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
-    maxAge: SESSION_DURATION_MS,
-  });
+  res.cookie('sw_session', rawToken, getSessionCookieOptions(req, true));
   return rawToken;
 }
 
@@ -266,7 +272,12 @@ function createOperationalNotification(params: {
     | 'COMPLAINT_REJECTED'
     | 'COMPLAINT_IN_PROGRESS'
     | 'COMPLAINT_COMPLETED'
-    | 'COLLECTOR_APPLICATION';
+    | 'COMPLAINT_ISSUE_REPORTED'
+    | 'COMPLAINT_CANCELLED'
+    | 'COMPLAINT_REASSIGNED'
+    | 'COLLECTOR_APPLICATION'
+    | 'COLLECTOR_APPLICATION_APPROVED'
+    | 'COLLECTOR_APPLICATION_REJECTED';
   priority: 'Critical' | 'High' | 'Warning' | 'Info';
   title: string;
   message: string;
@@ -275,8 +286,38 @@ function createOperationalNotification(params: {
   relatedAssignmentId?: string | null;
   complaintId?: string | null;
   status?: 'ACTIVE' | 'RESOLVED';
+  deferBroadcast?: boolean;
 }) {
   const now = Date.now();
+
+  if (params.complaintId) {
+    const duplicate = db
+      .prepare(`
+        SELECT id FROM notifications
+        WHERE complaint_id = ?
+          AND notification_type = ?
+          AND target_role = ?
+          AND COALESCE(target_user_id, '') = COALESCE(?, '')
+          AND (
+            (status = 'ACTIVE' AND notification_type IN ('NEW_COMPLAINT', 'COMPLAINT_ASSIGNED'))
+            OR (title = ? AND created_at >= ?)
+          )
+        LIMIT 1
+      `)
+      .get(
+        params.complaintId,
+        params.notificationType,
+        params.targetRole,
+        params.targetUserId || null,
+        params.title,
+        now - 10_000
+      ) as { id: string } | undefined;
+
+    if (duplicate) {
+      return duplicate.id;
+    }
+  }
+
   const id = `ntf-${now}-${crypto.randomBytes(4).toString('hex')}`;
   const status = params.status || 'ACTIVE';
   const resolvedAt = status === 'RESOLVED' ? now : null;
@@ -307,16 +348,18 @@ function createOperationalNotification(params: {
     resolvedAt
   );
 
-  broadcastRealtime('notification:new', {
-    id,
-    binId: params.binId || null,
-    complaintId: params.complaintId || null,
-    notificationType: params.notificationType,
-    priority: params.priority,
-    targetRole: params.targetRole,
-    targetUserId: params.targetUserId || null,
-    timestamp: now,
-  });
+  if (!params.deferBroadcast) {
+    broadcastRealtime('notification:new', {
+      id,
+      binId: params.binId || null,
+      complaintId: params.complaintId || null,
+      notificationType: params.notificationType,
+      priority: params.priority,
+      targetRole: params.targetRole,
+      targetUserId: params.targetUserId || null,
+      timestamp: now,
+    });
+  }
 
   return id;
 }
@@ -355,6 +398,16 @@ function recordComplaintStatusHistory(params: {
   return id;
 }
 
+function parseComplaintPhotoMetadata(raw: unknown): Record<string, any> | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function attachComplaintHistory(complaints: Array<any>): Array<any> {
   if (!complaints.length) return complaints;
   const historyRows = db
@@ -366,10 +419,14 @@ function attachComplaintHistory(complaints: Array<any>): Array<any> {
     list.push(row);
     map.set(row.complaint_id, list);
   }
-  return complaints.map((c) => ({
-    ...c,
-    status_history: map.get(c.id) || [],
-  }));
+  return complaints.map((c) => {
+    const { photo_metadata_json, ...rest } = c;
+    return {
+      ...rest,
+      photo_metadata: parseComplaintPhotoMetadata(photo_metadata_json),
+      status_history: map.get(c.id) || [],
+    };
+  });
 }
 
 function evaluateThresholdAndNotify(bin: any, newCapacity: number, now: number) {
@@ -679,8 +736,8 @@ async function startServer() {
       db.prepare(`
         INSERT INTO users (
           id, phone_number, email, full_name, password_hash, password_salt,
-          role, assigned_zone, is_available, is_active, language_pref, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'admin', 'All Zones', 1, 1, 'en', ?, ?)
+          role, assigned_zone, is_available, is_active, approval_status, language_pref, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'admin', 'All Zones', 1, 1, 'approved', 'en', ?, ?)
       `).run(
         userId,
         normalizedPhone,
@@ -693,7 +750,7 @@ async function startServer() {
       );
 
       const createdUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as unknown as DbUser;
-      const token = issueSession(createdUser, res);
+      const token = issueSession(createdUser, req, res);
 
       writeAuditLog({
         actorUserId: userId,
@@ -779,7 +836,7 @@ async function startServer() {
       );
 
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as unknown as DbUser;
-      const token = issueSession(user, res);
+      const token = issueSession(user, req, res);
 
       writeAuditLog({
         actorUserId: userId,
@@ -824,6 +881,11 @@ async function startServer() {
         return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
       }
 
+      const cleanEmail = typeof email === 'string' && email.trim() ? email.trim() : null;
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+
       const existing = db.prepare('SELECT id FROM users WHERE phone_number = ?').get(normalizedPhone);
       if (existing) {
         return res.status(409).json({
@@ -834,49 +896,100 @@ async function startServer() {
       const { salt, hash } = hashPassword(password);
       const now = Date.now();
       const userId = `usr-col-${now}-${crypto.randomBytes(3).toString('hex')}`;
+      const applicationId = `app-${now}-${crypto.randomBytes(3).toString('hex')}`;
       const lang = ['en', 'kn', 'hi'].includes(languagePref) ? languagePref : 'en';
       const cleanZone = typeof assignedZone === 'string' && assignedZone.trim() ? assignedZone.trim() : 'General';
+      const cleanName = fullName.trim();
 
-      db.prepare(`
-        INSERT INTO users (
-          id, phone_number, email, full_name, password_hash, password_salt,
-          role, assigned_zone, is_available, is_active, approval_status, language_pref, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'collector', ?, 0, 0, 'pending', ?, ?, ?)
-      `).run(
-        userId,
-        normalizedPhone,
-        typeof email === 'string' && email.trim() ? email.trim() : null,
-        fullName.trim(),
-        hash,
-        salt,
-        cleanZone,
-        lang,
-        now,
-        now
-      );
+      db.exec('BEGIN;');
+      try {
+        db.prepare(`
+          INSERT INTO users (
+            id, phone_number, email, full_name, password_hash, password_salt,
+            role, assigned_zone, is_available, is_active, approval_status, language_pref, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'collector', ?, 0, 0, 'pending', ?, ?, ?)
+        `).run(
+          userId,
+          normalizedPhone,
+          cleanEmail,
+          cleanName,
+          hash,
+          salt,
+          cleanZone,
+          lang,
+          now,
+          now
+        );
 
-      createOperationalNotification({
-        location: cleanZone,
+        db.prepare(`
+          INSERT INTO collector_applications (
+            id, applicant_id, applicant_name, phone_number, email, applied_zone,
+            status, reviewed_by_admin_id, reviewed_by_admin_name, rejection_reason,
+            decision_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, ?, ?)
+        `).run(
+          applicationId,
+          userId,
+          cleanName,
+          normalizedPhone,
+          cleanEmail,
+          cleanZone,
+          now,
+          now
+        );
+
+        createOperationalNotification({
+          location: cleanZone,
+          notificationType: 'COLLECTOR_APPLICATION',
+          priority: 'High',
+          title: `Collector Account Pending Approval: ${cleanName}`,
+          message: `${cleanName} (${normalizedPhone}) applied as a collector for ${cleanZone}. Review and approve in Admin Console -> Users & Collectors.`,
+          targetRole: 'admin',
+          deferBroadcast: true,
+        });
+
+        writeAuditLog({
+          actorUserId: userId,
+          actorRole: 'collector',
+          action: 'COLLECTOR_APPLIED',
+          entityType: 'collector_application',
+          entityId: applicationId,
+          details: `Collector application ${applicationId} submitted for ${cleanName} (${cleanZone}), awaiting admin approval.`,
+        });
+
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
+
+      broadcastRealtime('notification:new', {
         notificationType: 'COLLECTOR_APPLICATION',
-        priority: 'High',
-        title: `Collector Account Pending Approval: ${fullName.trim()}`,
-        message: `${fullName.trim()} (${normalizedPhone}) applied as a collector for ${cleanZone}. Review and approve in Admin Console -> Users & Collectors.`,
         targetRole: 'admin',
+        applicantId: userId,
+        applicationId,
+        timestamp: now,
       });
-
-      writeAuditLog({
-        actorUserId: userId,
-        actorRole: 'collector',
-        action: 'COLLECTOR_APPLIED',
-        entityType: 'user',
-        entityId: userId,
-        details: `Collector application submitted for ${fullName.trim()} (${cleanZone}), awaiting admin approval.`,
+      broadcastRealtime('notification:updated', { applicationId, timestamp: now });
+      broadcastRealtime('collector_application:created', {
+        applicationId,
+        applicantId: userId,
+        applicantName: cleanName,
+        appliedZone: cleanZone,
+        status: 'pending',
+        timestamp: now,
       });
-      broadcastRealtime('admin:updated', { entity: 'users', userId });
+      broadcastRealtime('admin:updated', {
+        entity: 'users',
+        subEntity: 'collector_applications',
+        userId,
+        applicationId,
+      });
 
       return res.status(201).json({
         success: true,
         pendingApproval: true,
+        applicationId,
         message: 'Collector registration submitted. An administrator must approve and activate your account before you can sign in.',
       });
     } catch (err: any) {
@@ -885,50 +998,263 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/collector-applications', requireAuth(['citizen']), (req: AuthedRequest, res) => {
     try {
-      const { phoneNumber, password, portalRole } = req.body;
+      const applicant = req.user!;
+      const { appliedZone, email } = req.body || {};
+      const cleanZone =
+        typeof appliedZone === 'string' && appliedZone.trim()
+          ? appliedZone.trim()
+          : applicant.assigned_zone || 'General';
+      const cleanEmail =
+        typeof email === 'string' && email.trim() ? email.trim() : applicant.email || null;
+
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+
+      const existingPending = db
+        .prepare("SELECT id FROM collector_applications WHERE applicant_id = ? AND status = 'pending' LIMIT 1")
+        .get(applicant.id);
+      if (existingPending) {
+        return res.status(409).json({
+          error: 'You already have a pending collector application awaiting administrator review.',
+        });
+      }
+
+      const now = Date.now();
+      const applicationId = `app-${now}-${crypto.randomBytes(3).toString('hex')}`;
+
+      db.exec('BEGIN;');
+      try {
+        db.prepare(`
+          INSERT INTO collector_applications (
+            id, applicant_id, applicant_name, phone_number, email, applied_zone,
+            status, reviewed_by_admin_id, reviewed_by_admin_name, rejection_reason,
+            decision_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, ?, ?)
+        `).run(
+          applicationId,
+          applicant.id,
+          applicant.full_name,
+          applicant.phone_number,
+          cleanEmail,
+          cleanZone,
+          now,
+          now
+        );
+
+        createOperationalNotification({
+          location: cleanZone,
+          notificationType: 'COLLECTOR_APPLICATION',
+          priority: 'High',
+          title: `Collector Account Pending Approval: ${applicant.full_name}`,
+          message: `${applicant.full_name} (${applicant.phone_number}) applied as a collector for ${cleanZone}. Review and approve in Admin Console -> Users & Collectors.`,
+          targetRole: 'admin',
+          deferBroadcast: true,
+        });
+
+        writeAuditLog({
+          actorUserId: applicant.id,
+          actorRole: applicant.role,
+          action: 'COLLECTOR_APPLIED',
+          entityType: 'collector_application',
+          entityId: applicationId,
+          details: `Citizen ${applicant.full_name} submitted collector application ${applicationId} for ${cleanZone}.`,
+        });
+
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
+
+      const application = db.prepare('SELECT * FROM collector_applications WHERE id = ?').get(applicationId);
+      broadcastRealtime('notification:new', {
+        notificationType: 'COLLECTOR_APPLICATION',
+        targetRole: 'admin',
+        applicantId: applicant.id,
+        applicationId,
+        timestamp: now,
+      });
+      broadcastRealtime('notification:updated', { applicationId, timestamp: now });
+      broadcastRealtime('collector_application:created', {
+        applicationId,
+        applicantId: applicant.id,
+        applicantName: applicant.full_name,
+        appliedZone: cleanZone,
+        status: 'pending',
+        timestamp: now,
+      });
+      broadcastRealtime('admin:updated', {
+        entity: 'users',
+        subEntity: 'collector_applications',
+        userId: applicant.id,
+        applicationId,
+      });
+
+      return res.status(201).json({ success: true, application });
+    } catch (err: any) {
+      console.error('Error in /api/collector-applications:', err);
+      return res.status(500).json({ error: 'Failed to submit collector application.' });
+    }
+  });
+
+  app.get('/api/collector-applications/my', requireAuth(), (req: AuthedRequest, res) => {
+    const applications = db
+      .prepare('SELECT * FROM collector_applications WHERE applicant_id = ? ORDER BY created_at DESC')
+      .all(req.user!.id);
+    return res.json({ applications });
+  });
+
+  app.post('/api/auth/collector-application-status', (req, res) => {
+    try {
+      const { phoneNumber, password } = req.body || {};
       const normalizedPhone = normalizeIndianPhone(phoneNumber);
       if (!normalizedPhone) {
         return res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (+91).' });
       }
       if (!password || typeof password !== 'string') {
-        return res.status(400).json({ error: 'Password is required.' });
+        return res.status(400).json({ error: 'Password is required to verify your application status.' });
       }
 
+      const rawTenDigits = normalizedPhone.slice(3);
       const user = db
-        .prepare('SELECT * FROM users WHERE phone_number = ?')
-        .get(normalizedPhone) as unknown as DbUser | undefined;
+        .prepare('SELECT * FROM users WHERE phone_number = ? OR phone_number = ? LIMIT 1')
+        .get(normalizedPhone, rawTenDigits) as unknown as DbUser | undefined;
 
       if (!user || !verifyPassword(password, user.password_salt, user.password_hash)) {
         return res.status(401).json({ error: 'Invalid mobile number or password.' });
       }
 
-      if (portalRole === 'collector' && user.role !== 'collector') {
-        return res.status(403).json({
-          error: 'This sign-in portal is exclusively for registered municipal collectors.',
+      const latestApp = db
+        .prepare('SELECT * FROM collector_applications WHERE applicant_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(user.id) as any;
+
+      if (!latestApp) {
+        return res.status(404).json({ error: 'No collector application was found for this account.' });
+      }
+
+      return res.json({
+        application: {
+          id: latestApp.id,
+          applicantName: latestApp.applicant_name,
+          phoneNumber: latestApp.phone_number,
+          email: latestApp.email,
+          appliedZone: latestApp.applied_zone,
+          status: latestApp.status,
+          rejectionReason: latestApp.rejection_reason || null,
+          reviewedByAdminName: latestApp.reviewed_by_admin_name || null,
+          decisionAt: latestApp.decision_at || null,
+          createdAt: latestApp.created_at,
+        },
+      });
+    } catch (err: any) {
+      console.error('Error checking collector application status:', err);
+      return res.status(500).json({ error: 'Failed to check application status.' });
+    }
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    try {
+      const { phoneNumber, password, portalRole } = req.body;
+      const normalizedPhone = normalizeIndianPhone(phoneNumber);
+      if (!normalizedPhone) {
+        return res.status(400).json({
+          code: 'INVALID_PHONE',
+          error: 'Please enter a valid 10-digit Indian mobile number (+91).',
+        });
+      }
+      if (!password || typeof password !== 'string') {
+        return res.status(400).json({
+          code: 'PASSWORD_REQUIRED',
+          error: 'Password is required.',
         });
       }
 
-      if (user.role === 'collector' && user.approval_status === 'pending') {
-        return res.status(403).json({
-          error: 'Your collector account is still pending administrator approval.',
+      const rawTenDigits = normalizedPhone.slice(3);
+      const user = db
+        .prepare('SELECT * FROM users WHERE phone_number = ? OR phone_number = ? LIMIT 1')
+        .get(normalizedPhone, rawTenDigits) as unknown as DbUser | undefined;
+
+      if (!user || !verifyPassword(password, user.password_salt, user.password_hash)) {
+        return res.status(401).json({
+          code: 'INVALID_CREDENTIALS',
+          error: 'Invalid mobile number or password.',
         });
       }
 
-      if (user.role === 'collector' && user.approval_status === 'rejected') {
+      const cleanRole = String(user.role || '').trim().toLowerCase() as DbUser['role'];
+      const cleanApproval = String(user.approval_status || 'approved').trim().toLowerCase();
+      const latestApp = db
+        .prepare('SELECT * FROM collector_applications WHERE applicant_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(user.id) as any;
+
+      if (portalRole === 'collector' && cleanRole !== 'collector') {
+        if (latestApp?.status === 'pending') {
+          return res.status(403).json({
+            code: 'COLLECTOR_PENDING_APPROVAL',
+            applicationStatus: 'pending',
+            appliedZone: latestApp.applied_zone,
+            error: 'Your collector application is awaiting administrator approval. Please wait for an administrator to approve your request.',
+          });
+        }
+        if (latestApp?.status === 'rejected') {
+          return res.status(403).json({
+            code: 'COLLECTOR_REJECTED',
+            applicationStatus: 'rejected',
+            rejectionReason: latestApp.rejection_reason || null,
+            decisionAt: latestApp.decision_at || null,
+            error: latestApp.rejection_reason
+              ? `Your collector application was declined by an administrator: ${latestApp.rejection_reason}`
+              : 'Your collector application was declined by an administrator.',
+          });
+        }
         return res.status(403).json({
-          error: 'Your collector application was declined by an administrator.',
+          code: 'ROLE_MISMATCH',
+          error: 'This sign-in portal is exclusively for registered municipal collectors. Citizens and administrators must use the standard Sign In page.',
+        });
+      }
+
+      if (cleanRole === 'collector' && cleanApproval === 'pending') {
+        return res.status(403).json({
+          code: 'COLLECTOR_PENDING_APPROVAL',
+          applicationStatus: 'pending',
+          appliedZone: latestApp?.applied_zone || user.assigned_zone,
+          error: 'Your collector account is awaiting administrator approval. Please contact an administrator to approve and activate your account.',
+        });
+      }
+
+      if (cleanRole === 'collector' && cleanApproval === 'rejected') {
+        const rejectionReason = latestApp?.rejection_reason || null;
+        return res.status(403).json({
+          code: 'COLLECTOR_REJECTED',
+          applicationStatus: 'rejected',
+          rejectionReason,
+          decisionAt: latestApp?.decision_at || null,
+          error: rejectionReason
+            ? `Your collector application was declined by an administrator: ${rejectionReason}`
+            : 'Your collector application was declined by an administrator.',
         });
       }
 
       if (!user.is_active) {
         return res.status(403).json({
+          code: 'ACCOUNT_INACTIVE',
           error: 'This account has been deactivated by an administrator.',
         });
       }
 
-      const token = issueSession(user, res);
+      if (user.phone_number !== normalizedPhone) {
+        db.prepare('UPDATE users SET phone_number = ?, updated_at = ? WHERE id = ?').run(
+          normalizedPhone,
+          Date.now(),
+          user.id
+        );
+        user.phone_number = normalizedPhone;
+      }
+
+      const token = issueSession(user, req, res);
       return res.json({
         authenticated: true,
         user: sanitizeUser(user),
@@ -956,12 +1282,7 @@ async function startServer() {
     if (tokenHash) {
       db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
     }
-    res.clearCookie('sw_session', {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      partitioned: true,
-    });
+    res.clearCookie('sw_session', getSessionCookieOptions(req, false));
     return res.json({ success: true });
   });
 
@@ -1715,7 +2036,7 @@ Return JSON matching the schema:
       .prepare(`
         SELECT id, full_name, phone_number, assigned_zone, is_available
         FROM users
-        WHERE role = 'collector' AND is_active = 1
+        WHERE role = 'collector' AND is_active = 1 AND LOWER(COALESCE(approval_status, 'approved')) = 'approved'
         ORDER BY full_name ASC
       `)
       .all();
@@ -1781,9 +2102,13 @@ Return JSON matching the schema:
 
       let validWorkerId: string | null = null;
       if (assignedWorkerId) {
-        const w = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'collector' AND is_active = 1").get(assignedWorkerId);
+        const w = db
+          .prepare(
+            "SELECT id FROM users WHERE id = ? AND role = 'collector' AND is_active = 1 AND LOWER(COALESCE(approval_status, 'approved')) = 'approved'"
+          )
+          .get(assignedWorkerId);
         if (!w) {
-          return res.status(400).json({ error: 'Selected worker is not an active collection worker.' });
+          return res.status(400).json({ error: 'Selected worker is not an active approved collection worker.' });
         }
         validWorkerId = assignedWorkerId;
       }
@@ -1899,9 +2224,13 @@ Return JSON matching the schema:
         if (!assignedWorkerId) {
           nextWorkerId = null;
         } else {
-          const w = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'collector'").get(assignedWorkerId);
+          const w = db
+            .prepare(
+              "SELECT id FROM users WHERE id = ? AND role = 'collector' AND is_active = 1 AND LOWER(COALESCE(approval_status, 'approved')) = 'approved'"
+            )
+            .get(assignedWorkerId);
           if (!w) {
-            return res.status(400).json({ error: 'Selected worker not found.' });
+            return res.status(400).json({ error: 'Selected worker is not an active approved collector.' });
           }
           nextWorkerId = assignedWorkerId;
         }
@@ -2032,10 +2361,12 @@ Return JSON matching the schema:
       let worker: DbUser | undefined;
       if (workerId) {
         worker = db
-          .prepare("SELECT * FROM users WHERE id = ? AND role = 'collector' AND is_active = 1")
+          .prepare(
+            "SELECT * FROM users WHERE id = ? AND role = 'collector' AND is_active = 1 AND LOWER(COALESCE(approval_status, 'approved')) = 'approved'"
+          )
           .get(workerId) as unknown as DbUser | undefined;
         if (!worker) {
-          return res.status(404).json({ error: 'Selected worker is not an active collection worker.' });
+          return res.status(404).json({ error: 'Selected worker is not an active approved collection worker.' });
         }
       }
 
@@ -2636,6 +2967,95 @@ Return JSON matching the schema:
     return res.json({ success: true, active: Boolean(nextActive) });
   });
 
+  app.post('/api/geocode/reverse', requireAuth(['citizen', 'admin']), async (req: AuthedRequest, res) => {
+    try {
+      const { latitude, longitude } = req.body || {};
+      const validLat =
+        typeof latitude === 'number' && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90
+          ? Number(latitude.toFixed(6))
+          : null;
+      const validLng =
+        typeof longitude === 'number' && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180
+          ? Number(longitude.toFixed(6))
+          : null;
+
+      if (validLat === null || validLng === null) {
+        return res.status(400).json({ error: 'Valid numeric latitude and longitude coordinates are required.' });
+      }
+
+      const nominatimUrl = new URL('https://nominatim.openstreetmap.org/reverse');
+      nominatimUrl.searchParams.set('format', 'jsonv2');
+      nominatimUrl.searchParams.set('lat', String(validLat));
+      nominatimUrl.searchParams.set('lon', String(validLng));
+      nominatimUrl.searchParams.set('zoom', '18');
+      nominatimUrl.searchParams.set('addressdetails', '1');
+
+      const controller = new AbortController();
+      const timeoutHandle = setTimeout(() => controller.abort(), 7000);
+
+      let osmResponse: globalThis.Response;
+      try {
+        osmResponse = await fetch(nominatimUrl.toString(), {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'Accept-Language': 'en',
+            'User-Agent': 'SmartWasteAI-CleanCity/1.0',
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutHandle);
+      }
+
+      if (osmResponse.status === 429) {
+        return res.status(429).json({
+          error: 'OpenStreetMap address lookup is temporarily busy. Coordinates are captured — please enter the address manually.',
+        });
+      }
+
+      if (!osmResponse.ok) {
+        return res.status(502).json({
+          error: 'Could not look up street address automatically. Please enter the waste address manually.',
+        });
+      }
+
+      const osmData = (await osmResponse.json().catch(() => null)) as any;
+      const formattedAddress =
+        typeof osmData?.display_name === 'string' && osmData.display_name.trim()
+          ? osmData.display_name.trim()
+          : null;
+
+      if (!formattedAddress) {
+        return res.status(404).json({
+          error: 'No street address found for these coordinates. Please enter the address manually.',
+        });
+      }
+
+      const addr = osmData?.address || {};
+      const suggestedArea =
+        addr.suburb ||
+        addr.neighbourhood ||
+        addr.quarter ||
+        addr.city_district ||
+        addr.town ||
+        addr.city ||
+        null;
+
+      return res.json({
+        formattedAddress,
+        placeId: osmData?.place_id ? String(osmData.place_id) : null,
+        suggestedArea: typeof suggestedArea === 'string' ? suggestedArea : null,
+        provider: 'openstreetmap_nominatim',
+      });
+    } catch (err: any) {
+      console.error('Error in /api/geocode/reverse:', err);
+      return res.status(502).json({
+        error: 'Unable to reach address lookup service. Coordinates are saved — enter the address manually.',
+      });
+    }
+  });
+
   app.post('/api/complaints', requireAuth(['citizen', 'admin']), (req: AuthedRequest, res) => {
     try {
       const {
@@ -2645,9 +3065,11 @@ Return JSON matching the schema:
         locationText,
         latitude = null,
         longitude = null,
+        gpsAccuracyMeters = null,
         zone = 'General',
         priority = 'Medium',
         photoDataUrl = null,
+        photoMetadata = null,
       } = req.body;
 
       if (!title || typeof title !== 'string' || title.trim().length < 3) {
@@ -2664,17 +3086,105 @@ Return JSON matching the schema:
       const cleanDesc = (description || '').trim() || 'Waste collection requested by citizen.';
       const cleanLoc = locationText.trim();
       const cleanZone = typeof zone === 'string' && zone.trim() ? zone.trim() : 'General';
-      const cleanPhoto = typeof photoDataUrl === 'string' && photoDataUrl.length <= 2_000_000 ? photoDataUrl : null;
+      const cleanPhoto =
+        typeof photoDataUrl === 'string' &&
+        photoDataUrl.startsWith('data:image/') &&
+        photoDataUrl.length <= 2_000_000
+          ? photoDataUrl
+          : null;
+
+      const validLat =
+        typeof latitude === 'number' && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90
+          ? Number(latitude.toFixed(6))
+          : null;
+      const validLng =
+        typeof longitude === 'number' && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180
+          ? Number(longitude.toFixed(6))
+          : null;
+      const validAccuracy =
+        typeof gpsAccuracyMeters === 'number' &&
+        Number.isFinite(gpsAccuracyMeters) &&
+        gpsAccuracyMeters >= 0 &&
+        gpsAccuracyMeters <= 100000
+          ? Math.round(gpsAccuracyMeters * 10) / 10
+          : null;
+
+      let cleanPhotoMetadataJson: string | null = null;
+      if (cleanPhoto && photoMetadata && typeof photoMetadata === 'object') {
+        const metaLat =
+          typeof photoMetadata.latitude === 'number' &&
+          Number.isFinite(photoMetadata.latitude) &&
+          photoMetadata.latitude >= -90 &&
+          photoMetadata.latitude <= 90
+            ? Number(photoMetadata.latitude.toFixed(6))
+            : null;
+        const metaLng =
+          typeof photoMetadata.longitude === 'number' &&
+          Number.isFinite(photoMetadata.longitude) &&
+          photoMetadata.longitude >= -180 &&
+          photoMetadata.longitude <= 180
+            ? Number(photoMetadata.longitude.toFixed(6))
+            : null;
+        const metaAcc =
+          typeof photoMetadata.accuracyMeters === 'number' &&
+          Number.isFinite(photoMetadata.accuracyMeters) &&
+          photoMetadata.accuracyMeters >= 0 &&
+          photoMetadata.accuracyMeters <= 100000
+            ? Math.round(photoMetadata.accuracyMeters * 10) / 10
+            : null;
+        const capturedAt =
+          typeof photoMetadata.capturedAt === 'number' && Number.isFinite(photoMetadata.capturedAt)
+            ? photoMetadata.capturedAt
+            : now;
+        const allowedSources = ['camera', 'gallery'];
+        const allowedStatuses = [
+          'live_captured',
+          'current_location_for_gallery',
+          'permission_denied',
+          'gps_unavailable',
+          'not_captured',
+        ];
+        const sanitizedMeta = {
+          source: allowedSources.includes(photoMetadata.source) ? photoMetadata.source : 'gallery',
+          gpsStatus: allowedStatuses.includes(photoMetadata.gpsStatus)
+            ? photoMetadata.gpsStatus
+            : metaLat !== null && metaLng !== null
+              ? 'live_captured'
+              : 'not_captured',
+          gpsNote:
+            typeof photoMetadata.gpsNote === 'string' && photoMetadata.gpsNote.trim()
+              ? photoMetadata.gpsNote.trim().slice(0, 300)
+              : null,
+          latitude: metaLat,
+          longitude: metaLng,
+          accuracyMeters: metaAcc,
+          capturedAt,
+          captureDate:
+            typeof photoMetadata.captureDate === 'string' && photoMetadata.captureDate.trim()
+              ? photoMetadata.captureDate.trim().slice(0, 60)
+              : new Date(capturedAt).toLocaleDateString(),
+          captureTime:
+            typeof photoMetadata.captureTime === 'string' && photoMetadata.captureTime.trim()
+              ? photoMetadata.captureTime.trim().slice(0, 60)
+              : new Date(capturedAt).toLocaleTimeString(),
+          locationAddress:
+            typeof photoMetadata.locationAddress === 'string' && photoMetadata.locationAddress.trim()
+              ? photoMetadata.locationAddress.trim().slice(0, 300)
+              : cleanLoc,
+        };
+        cleanPhotoMetadataJson = JSON.stringify(sanitizedMeta);
+      }
 
       db.exec('BEGIN;');
       try {
         db.prepare(`
           INSERT INTO waste_complaints (
             id, citizen_id, citizen_name, citizen_phone, title, waste_category,
-            description, location_text, latitude, longitude, zone, priority, photo_data_url,
+            description, location_text, latitude, longitude, gps_accuracy_meters,
+            zone, priority, photo_data_url, photo_metadata_json,
             status, assigned_collector_id, assigned_collector_name, assigned_collector_phone,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', NULL, NULL, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', NULL, NULL, NULL, ?, ?)
         `).run(
           complaintId,
           req.user!.id,
@@ -2684,11 +3194,13 @@ Return JSON matching the schema:
           cleanCategory,
           cleanDesc,
           cleanLoc,
-          typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null,
-          typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null,
+          validLat,
+          validLng,
+          validAccuracy,
           cleanZone,
           cleanPriority,
           cleanPhoto,
+          cleanPhotoMetadataJson,
           now,
           now
         );
@@ -2716,6 +3228,7 @@ Return JSON matching the schema:
           message: `Your complaint "${title.trim()}" at ${cleanLoc} has been submitted and sent to the municipal administrator for collector assignment.`,
           targetRole: 'citizen',
           targetUserId: req.user!.id,
+          deferBroadcast: true,
         });
 
         // Real-time alert to administrator so admin can assign a collector
@@ -2728,6 +3241,7 @@ Return JSON matching the schema:
           title: `New Citizen Complaint (${complaintId})`,
           message: `${req.user!.full_name} reported ${cleanCategory} waste (${cleanPriority} priority) at ${cleanLoc}. Assign a municipal collector.`,
           targetRole: 'admin',
+          deferBroadcast: true,
         });
 
         writeAuditLog({
@@ -2748,6 +3262,13 @@ Return JSON matching the schema:
       const created = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
       const [withHistory] = attachComplaintHistory([created]);
       broadcastRealtime('complaint:updated', { complaintId, status: 'Submitted', timestamp: now });
+      broadcastRealtime('notification:new', {
+        complaintId,
+        notificationType: 'NEW_COMPLAINT',
+        targetRole: 'admin',
+        timestamp: now,
+      });
+      broadcastRealtime('notification:updated', { complaintId, timestamp: now });
       broadcastRealtime('admin:updated', { entity: 'complaints', complaintId });
       return res.status(201).json({ success: true, complaint: withHistory });
     } catch (err: any) {
@@ -2797,7 +3318,7 @@ Return JSON matching the schema:
     return res.json({ history });
   });
 
-  app.patch('/api/complaints/:id/collector-action', requireAuth(['collector', 'admin']), (req: AuthedRequest, res) => {
+  app.patch('/api/complaints/:id/collector-action', requireAuth(['collector']), (req: AuthedRequest, res) => {
     try {
       const complaintId = req.params.id;
       const {
@@ -2807,10 +3328,11 @@ Return JSON matching the schema:
         completionPhotoUrl,
         completionNotes = '',
         rejectionReason = '',
+        issueReason = '',
       } = req.body;
       const complaint = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
       if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
-      if (req.user!.role === 'collector' && complaint.assigned_collector_id !== req.user!.id) {
+      if (complaint.assigned_collector_id !== req.user!.id) {
         return res.status(403).json({ error: 'You are not assigned to this complaint.' });
       }
 
@@ -2843,7 +3365,6 @@ Return JSON matching the schema:
             createdAt: now,
           });
 
-          // Mark pending assignment alert as resolved on collector side
           db.prepare(`
             UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
             WHERE complaint_id = ? AND notification_type = 'COMPLAINT_ASSIGNED' AND status = 'ACTIVE'
@@ -2858,6 +3379,7 @@ Return JSON matching the schema:
             title: `Collector Accepted Complaint (${complaintId})`,
             message: `${req.user!.full_name} accepted complaint ${complaintId} at ${complaint.location_text}.`,
             targetRole: 'admin',
+            deferBroadcast: true,
           });
 
           createOperationalNotification({
@@ -2870,6 +3392,7 @@ Return JSON matching the schema:
             message: `Collector ${req.user!.full_name} accepted your waste complaint at ${complaint.location_text} and is preparing for pickup.`,
             targetRole: 'citizen',
             targetUserId: complaint.citizen_id,
+            deferBroadcast: true,
           });
 
           writeAuditLog({
@@ -2919,6 +3442,7 @@ Return JSON matching the schema:
             title: `Collection In Progress (${complaintId})`,
             message: `${req.user!.full_name} started cleanup for complaint ${complaintId} at ${complaint.location_text}.`,
             targetRole: 'admin',
+            deferBroadcast: true,
           });
 
           createOperationalNotification({
@@ -2931,6 +3455,7 @@ Return JSON matching the schema:
             message: `Collector ${req.user!.full_name} has started collecting garbage at ${complaint.location_text}.`,
             targetRole: 'citizen',
             targetUserId: complaint.citizen_id,
+            deferBroadcast: true,
           });
 
           writeAuditLog({
@@ -2947,6 +3472,76 @@ Return JSON matching the schema:
           db.exec('ROLLBACK;');
           throw err;
         }
+      } else if (action === 'progress_update') {
+        if (!['Accepted', 'In Progress'].includes(prevStatus)) {
+          return res.status(409).json({ error: `Cannot post progress update in "${prevStatus}" status.` });
+        }
+        const progressNote = typeof completionNotes === 'string' ? completionNotes.trim() : '';
+        if (progressNote.length < 3) {
+          return res.status(400).json({ error: 'Enter a brief field progress note (min 3 characters).' });
+        }
+        newStatus = 'In Progress';
+        db.exec('BEGIN;');
+        try {
+          db.prepare(`
+            UPDATE waste_complaints
+            SET status = 'In Progress',
+                started_at = COALESCE(started_at, ?),
+                completion_notes = ?,
+                updated_at = ?
+            WHERE id = ?
+          `).run(now, progressNote, now, complaintId);
+
+          recordComplaintStatusHistory({
+            complaintId,
+            previousStatus: prevStatus,
+            newStatus: 'In Progress',
+            changedByUserId: req.user!.id,
+            changedByName: req.user!.full_name,
+            changedByRole: req.user!.role,
+            notes: progressNote,
+            createdAt: now,
+          });
+
+          createOperationalNotification({
+            complaintId,
+            location: complaint.location_text,
+            wasteCategory: complaint.waste_category,
+            notificationType: 'COMPLAINT_IN_PROGRESS',
+            priority: 'Info',
+            title: `Field Progress Update (${complaintId})`,
+            message: `${req.user!.full_name}: ${progressNote}`,
+            targetRole: 'admin',
+            deferBroadcast: true,
+          });
+
+          createOperationalNotification({
+            complaintId,
+            location: complaint.location_text,
+            wasteCategory: complaint.waste_category,
+            notificationType: 'COMPLAINT_UPDATE',
+            priority: 'Info',
+            title: `Collection Progress Update (${complaintId})`,
+            message: `${req.user!.full_name} updated your complaint: ${progressNote}`,
+            targetRole: 'citizen',
+            targetUserId: complaint.citizen_id,
+            deferBroadcast: true,
+          });
+
+          writeAuditLog({
+            actorUserId: req.user!.id,
+            actorRole: req.user!.role,
+            action: 'COMPLAINT_PROGRESS_UPDATED',
+            entityType: 'waste_complaint',
+            entityId: complaintId,
+            details: `${req.user!.full_name} posted progress update on ${complaintId}: ${progressNote}`,
+          });
+
+          db.exec('COMMIT;');
+        } catch (err) {
+          db.exec('ROLLBACK;');
+          throw err;
+        }
       } else if (action === 'complete') {
         if (!['Assigned', 'Accepted', 'In Progress'].includes(prevStatus)) {
           return res.status(409).json({ error: `Complaint ${complaintId} is already "${prevStatus}".` });
@@ -2956,13 +3551,12 @@ Return JSON matching the schema:
           (typeof completionPhotoUrl === 'string' && completionPhotoUrl.startsWith('data:image/') && completionPhotoUrl) ||
           '';
         const finalBeforePhoto =
-          typeof beforePhotoUrl === 'string' && beforePhotoUrl.startsWith('data:image/') ? beforePhotoUrl : null;
+          typeof beforePhotoUrl === 'string' && beforePhotoUrl.startsWith('data:image/')
+            ? beforePhotoUrl
+            : complaint.before_photo_url || null;
 
-        if (!finalBeforePhoto) {
-          return res.status(400).json({ error: 'A before-collection photograph is required for completion proof.' });
-        }
         if (!finalAfterPhoto) {
-          return res.status(400).json({ error: 'An after-collection photograph is required for completion proof.' });
+          return res.status(400).json({ error: 'An after-cleaning completion photograph is required for completion proof.' });
         }
 
         const cleanNotes = typeof completionNotes === 'string' && completionNotes.trim()
@@ -3019,9 +3613,10 @@ Return JSON matching the schema:
             notificationType: 'COMPLAINT_COMPLETED',
             priority: 'Info',
             title: `Complaint Completed (${complaintId})`,
-            message: `${req.user!.full_name} completed waste collection for ${complaintId} (${complaint.location_text}) with before/after proof photos.`,
+            message: `${req.user!.full_name} completed waste collection for ${complaintId} (${complaint.location_text}) with verified completion proof.`,
             targetRole: 'admin',
             status: 'RESOLVED',
+            deferBroadcast: true,
           });
 
           createOperationalNotification({
@@ -3031,10 +3626,11 @@ Return JSON matching the schema:
             notificationType: 'COMPLAINT_COMPLETED',
             priority: 'Info',
             title: `Waste Collection Completed (${complaintId})`,
-            message: `Your complaint at ${complaint.location_text} has been completed by ${req.user!.full_name}. View the completion proof photos in your dashboard.`,
+            message: `Your complaint at ${complaint.location_text} has been completed by ${req.user!.full_name}. View the completion proof photo in your dashboard.`,
             targetRole: 'citizen',
             targetUserId: complaint.citizen_id,
             status: 'RESOLVED',
+            deferBroadcast: true,
           });
 
           writeAuditLog({
@@ -3043,7 +3639,7 @@ Return JSON matching the schema:
             action: 'COMPLAINT_COMPLETED',
             entityType: 'waste_complaint',
             entityId: complaintId,
-            details: `${req.user!.full_name} completed complaint ${complaintId} with verified before/after proof.`,
+            details: `${req.user!.full_name} completed complaint ${complaintId} with verified completion proof.`,
           });
 
           db.exec('COMMIT;');
@@ -3069,6 +3665,8 @@ Return JSON matching the schema:
                 assigned_collector_id = NULL,
                 assigned_collector_name = NULL,
                 assigned_collector_phone = NULL,
+                accepted_at = NULL,
+                started_at = NULL,
                 rejected_reason = ?,
                 updated_at = ?
             WHERE id = ?
@@ -3099,6 +3697,7 @@ Return JSON matching the schema:
             title: `Complaint Declined — Reassignment Needed (${complaintId})`,
             message: `${req.user!.full_name} declined complaint ${complaintId} at ${complaint.location_text}. Reason: ${reason}. Please assign another collector.`,
             targetRole: 'admin',
+            deferBroadcast: true,
           });
 
           createOperationalNotification({
@@ -3111,6 +3710,7 @@ Return JSON matching the schema:
             message: `Your complaint at ${complaint.location_text} is being reassigned to another available municipal collector.`,
             targetRole: 'citizen',
             targetUserId: complaint.citizen_id,
+            deferBroadcast: true,
           });
 
           writeAuditLog({
@@ -3127,6 +3727,76 @@ Return JSON matching the schema:
           db.exec('ROLLBACK;');
           throw err;
         }
+      } else if (action === 'report_issue') {
+        if (!['Assigned', 'Accepted', 'In Progress'].includes(prevStatus)) {
+          return res.status(409).json({ error: `Cannot report field issue in "${prevStatus}" status.` });
+        }
+        const reason = String(issueReason || rejectionReason || '').trim();
+        if (reason.length < 3) {
+          return res.status(400).json({ error: 'Please describe the field issue (at least 3 characters).' });
+        }
+
+        newStatus = 'Reported Issue';
+        db.exec('BEGIN;');
+        try {
+          db.prepare(`
+            UPDATE waste_complaints
+            SET status = 'Reported Issue',
+                rejected_reason = ?,
+                updated_at = ?
+            WHERE id = ?
+          `).run(reason, now, complaintId);
+
+          recordComplaintStatusHistory({
+            complaintId,
+            previousStatus: prevStatus,
+            newStatus: 'Reported Issue',
+            changedByUserId: req.user!.id,
+            changedByName: req.user!.full_name,
+            changedByRole: req.user!.role,
+            notes: `Field issue reported by ${req.user!.full_name}: ${reason}`,
+            createdAt: now,
+          });
+
+          createOperationalNotification({
+            complaintId,
+            location: complaint.location_text,
+            wasteCategory: complaint.waste_category,
+            notificationType: 'COMPLAINT_ISSUE_REPORTED',
+            priority: 'High',
+            title: `Field Issue Reported (${complaintId})`,
+            message: `${req.user!.full_name} reported an issue at ${complaint.location_text}: ${reason}. Review or reassign in Admin Console.`,
+            targetRole: 'admin',
+            deferBroadcast: true,
+          });
+
+          createOperationalNotification({
+            complaintId,
+            location: complaint.location_text,
+            wasteCategory: complaint.waste_category,
+            notificationType: 'COMPLAINT_UPDATE',
+            priority: 'Warning',
+            title: `Collection Delay / Field Issue (${complaintId})`,
+            message: `Collector ${req.user!.full_name} reported a site issue at ${complaint.location_text}: ${reason}. Administrator review is underway.`,
+            targetRole: 'citizen',
+            targetUserId: complaint.citizen_id,
+            deferBroadcast: true,
+          });
+
+          writeAuditLog({
+            actorUserId: req.user!.id,
+            actorRole: req.user!.role,
+            action: 'COMPLAINT_ISSUE_REPORTED',
+            entityType: 'waste_complaint',
+            entityId: complaintId,
+            details: `${req.user!.full_name} reported issue on ${complaintId}: ${reason}`,
+          });
+
+          db.exec('COMMIT;');
+        } catch (err) {
+          db.exec('ROLLBACK;');
+          throw err;
+        }
       } else {
         return res.status(400).json({ error: 'Invalid complaint action.' });
       }
@@ -3134,6 +3804,7 @@ Return JSON matching the schema:
       const updated = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
       const [withHistory] = attachComplaintHistory([updated]);
       broadcastRealtime('complaint:updated', { complaintId, status: newStatus, timestamp: now });
+      broadcastRealtime('notification:new', { complaintId, status: newStatus, timestamp: now });
       broadcastRealtime('notification:updated', { complaintId, timestamp: now });
       if (newStatus === 'Completed') {
         broadcastRealtime('collection:completed', { complaintId, timestamp: now });
@@ -3151,12 +3822,14 @@ Return JSON matching the schema:
     const { collectorId, priority } = req.body;
     const complaint = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
     if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
-    if (complaint.status === 'Completed') {
-      return res.status(409).json({ error: 'Completed complaints cannot be reassigned.' });
+    if (['Completed', 'Cancelled'].includes(complaint.status)) {
+      return res.status(409).json({ error: `${complaint.status} complaints cannot be reassigned.` });
     }
 
     const collector = db
-      .prepare("SELECT * FROM users WHERE id = ? AND role = 'collector' AND is_active = 1 AND approval_status = 'approved'")
+      .prepare(
+        "SELECT * FROM users WHERE id = ? AND role = 'collector' AND is_active = 1 AND LOWER(COALESCE(approval_status, 'approved')) = 'approved'"
+      )
       .get(collectorId) as unknown as DbUser | undefined;
     if (!collector) {
       return res.status(404).json({ error: 'Selected collector is not an active approved collector.' });
@@ -3164,6 +3837,9 @@ Return JSON matching the schema:
 
     const now = Date.now();
     const prevStatus = complaint.status;
+    const prevCollectorId = complaint.assigned_collector_id as string | null;
+    const prevCollectorName = complaint.assigned_collector_name as string | null;
+    const isReassignment = Boolean(prevCollectorId && prevCollectorId !== collector.id);
     const nextPriority = ['Critical', 'High', 'Medium', 'Low'].includes(priority)
       ? priority
       : complaint.priority || 'Medium';
@@ -3187,27 +3863,42 @@ Return JSON matching the schema:
       recordComplaintStatusHistory({
         complaintId,
         previousStatus: prevStatus,
-        newStatus: 'Assigned',
+        newStatus: isReassignment ? 'Reassigned' : 'Assigned',
         changedByUserId: req.user!.id,
         changedByName: req.user!.full_name,
         changedByRole: 'admin',
-        notes: `Assigned by administrator ${req.user!.full_name} to collector ${collector.full_name} (${nextPriority} priority).`,
+        notes: isReassignment
+          ? `Reassigned by administrator ${req.user!.full_name} from ${prevCollectorName || 'previous collector'} to ${collector.full_name} (${nextPriority} priority).`
+          : `Assigned by administrator ${req.user!.full_name} to collector ${collector.full_name} (${nextPriority} priority).`,
         createdAt: now,
       });
 
-      // Mark earlier unassigned/rejected admin alerts resolved
       db.prepare(`
         UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
-        WHERE complaint_id = ? AND notification_type IN ('NEW_COMPLAINT', 'COMPLAINT_REJECTED') AND status = 'ACTIVE'
+        WHERE complaint_id = ? AND notification_type IN ('NEW_COMPLAINT', 'COMPLAINT_REJECTED', 'COMPLAINT_ISSUE_REPORTED') AND status = 'ACTIVE'
       `).run(now, complaintId);
 
-      // Mark previous collector's assignment alert resolved if reassigned
       db.prepare(`
         UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
         WHERE complaint_id = ? AND notification_type = 'COMPLAINT_ASSIGNED' AND target_user_id != ? AND status = 'ACTIVE'
       `).run(now, complaintId, collector.id);
 
-      // Instant Citizen-to-Collector Notification
+      if (isReassignment && prevCollectorId) {
+        createOperationalNotification({
+          complaintId,
+          location: complaint.location_text,
+          wasteCategory: complaint.waste_category,
+          notificationType: 'COMPLAINT_REASSIGNED',
+          priority: 'Info',
+          title: `Complaint Reassigned (${complaintId})`,
+          message: `Administrator reassigned complaint ${complaintId} at ${complaint.location_text} to another collector.`,
+          targetRole: 'collector',
+          targetUserId: prevCollectorId,
+          status: 'RESOLVED',
+          deferBroadcast: true,
+        });
+      }
+
       createOperationalNotification({
         complaintId,
         location: complaint.location_text,
@@ -3218,28 +3909,31 @@ Return JSON matching the schema:
         message: `New Garbage Collection Task Assigned! A citizen has reported ${complaint.waste_category} garbage (${nextPriority} priority) at ${complaint.location_text}. Please review the complaint and take necessary action.`,
         targetRole: 'collector',
         targetUserId: collector.id,
+        deferBroadcast: true,
       });
 
-      // Confirmation notification to citizen
       createOperationalNotification({
         complaintId,
         location: complaint.location_text,
         wasteCategory: complaint.waste_category,
         notificationType: 'COMPLAINT_UPDATE',
         priority: 'Info',
-        title: `Collector Assigned to Your Complaint (${complaintId})`,
+        title: isReassignment
+          ? `New Collector Assigned (${complaintId})`
+          : `Collector Assigned to Your Complaint (${complaintId})`,
         message: `Collector ${collector.full_name} (${collector.assigned_zone}) has been assigned to collect the reported ${complaint.waste_category} waste at ${complaint.location_text}.`,
         targetRole: 'citizen',
         targetUserId: complaint.citizen_id,
+        deferBroadcast: true,
       });
 
       writeAuditLog({
         actorUserId: req.user!.id,
         actorRole: 'admin',
-        action: 'COMPLAINT_ASSIGNED',
+        action: isReassignment ? 'COMPLAINT_REASSIGNED' : 'COMPLAINT_ASSIGNED',
         entityType: 'waste_complaint',
         entityId: complaintId,
-        details: `Assigned complaint ${complaintId} to collector ${collector.full_name} (${nextPriority}).`,
+        details: `${isReassignment ? 'Reassigned' : 'Assigned'} complaint ${complaintId} to collector ${collector.full_name} (${nextPriority}).`,
       });
 
       db.exec('COMMIT;');
@@ -3251,12 +3945,108 @@ Return JSON matching the schema:
     const updated = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
     const [withHistory] = attachComplaintHistory([updated]);
     broadcastRealtime('complaint:updated', { complaintId, status: 'Assigned', collectorId: collector.id, timestamp: now });
+    broadcastRealtime('notification:new', { complaintId, collectorId: collector.id, timestamp: now });
     broadcastRealtime('notification:updated', { complaintId, timestamp: now });
     broadcastRealtime('admin:updated', { entity: 'complaints', complaintId });
     return res.json({ success: true, complaint: withHistory });
   });
 
-  app.patch('/api/collector/availability', requireAuth(['collector', 'admin']), (req: AuthedRequest, res) => {
+  app.patch('/api/admin/complaints/:id/cancel', requireAuth(['admin']), (req: AuthedRequest, res) => {
+    const complaintId = req.params.id;
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : 'Cancelled by municipal administrator.';
+
+    const complaint = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
+    if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
+    if (['Completed', 'Cancelled'].includes(complaint.status)) {
+      return res.status(409).json({ error: `Complaint is already "${complaint.status}".` });
+    }
+
+    const now = Date.now();
+    const prevStatus = complaint.status;
+
+    db.exec('BEGIN;');
+    try {
+      db.prepare(`
+        UPDATE waste_complaints
+        SET status = 'Cancelled',
+            rejected_reason = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(reason, now, complaintId);
+
+      recordComplaintStatusHistory({
+        complaintId,
+        previousStatus: prevStatus,
+        newStatus: 'Cancelled',
+        changedByUserId: req.user!.id,
+        changedByName: req.user!.full_name,
+        changedByRole: 'admin',
+        notes: reason,
+        createdAt: now,
+      });
+
+      db.prepare(`
+        UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
+        WHERE complaint_id = ? AND status = 'ACTIVE'
+      `).run(now, complaintId);
+
+      createOperationalNotification({
+        complaintId,
+        location: complaint.location_text,
+        wasteCategory: complaint.waste_category,
+        notificationType: 'COMPLAINT_CANCELLED',
+        priority: 'Info',
+        title: `Complaint Cancelled (${complaintId})`,
+        message: `Your complaint at ${complaint.location_text} was cancelled by administrator: ${reason}`,
+        targetRole: 'citizen',
+        targetUserId: complaint.citizen_id,
+        status: 'RESOLVED',
+        deferBroadcast: true,
+      });
+
+      if (complaint.assigned_collector_id) {
+        createOperationalNotification({
+          complaintId,
+          location: complaint.location_text,
+          wasteCategory: complaint.waste_category,
+          notificationType: 'COMPLAINT_CANCELLED',
+          priority: 'Info',
+          title: `Assigned Task Cancelled (${complaintId})`,
+          message: `Complaint ${complaintId} at ${complaint.location_text} was cancelled by administrator (${reason}).`,
+          targetRole: 'collector',
+          targetUserId: complaint.assigned_collector_id,
+          status: 'RESOLVED',
+          deferBroadcast: true,
+        });
+      }
+
+      writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: 'admin',
+        action: 'COMPLAINT_CANCELLED',
+        entityType: 'waste_complaint',
+        entityId: complaintId,
+        details: `Administrator cancelled complaint ${complaintId}: ${reason}`,
+      });
+
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+
+    const updated = db.prepare('SELECT * FROM waste_complaints WHERE id = ?').get(complaintId) as any;
+    const [withHistory] = attachComplaintHistory([updated]);
+    broadcastRealtime('complaint:updated', { complaintId, status: 'Cancelled', timestamp: now });
+    broadcastRealtime('notification:new', { complaintId, status: 'Cancelled', timestamp: now });
+    broadcastRealtime('notification:updated', { complaintId, timestamp: now });
+    broadcastRealtime('admin:updated', { entity: 'complaints', complaintId });
+    return res.json({ success: true, complaint: withHistory });
+  });
+
+  app.patch('/api/collector/availability', requireAuth(['collector']), (req: AuthedRequest, res) => {
     const val = req.body.isAvailable ? 1 : 0;
     db.prepare('UPDATE users SET is_available = ?, updated_at = ? WHERE id = ?').run(val, Date.now(), req.user!.id);
     broadcastRealtime('collector:availability', { collectorId: req.user!.id, isAvailable: Boolean(val) });
@@ -3337,12 +4127,95 @@ Return JSON matching the schema:
   // =========================================================================
   // ADMINISTRATOR OVERVIEW & USER MANAGEMENT & MONTHLY PDF REPORT API
   // =========================================================================
+  function syncMissingCollectorApplications() {
+    const missingApplicants = db
+      .prepare(`
+        SELECT u.*
+        FROM users u
+        WHERE LOWER(COALESCE(u.approval_status, 'approved')) IN ('pending', 'rejected')
+          AND NOT EXISTS (
+            SELECT 1 FROM collector_applications ca WHERE ca.applicant_id = u.id
+          )
+      `)
+      .all() as unknown as DbUser[];
+
+    if (missingApplicants.length === 0) return;
+
+    const insertStmt = db.prepare(`
+      INSERT INTO collector_applications (
+        id, applicant_id, applicant_name, phone_number, email, applied_zone,
+        status, reviewed_by_admin_id, reviewed_by_admin_name, rejection_reason,
+        decision_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+    `);
+
+    for (const applicant of missingApplicants) {
+      const cleanStatus =
+        String(applicant.approval_status || '').toLowerCase() === 'rejected'
+          ? 'rejected'
+          : 'pending';
+      const createdAt = applicant.created_at || Date.now();
+      const updatedAt = applicant.updated_at || createdAt;
+      const appId = `app-${createdAt}-${crypto.randomBytes(3).toString('hex')}`;
+      insertStmt.run(
+        appId,
+        applicant.id,
+        applicant.full_name,
+        applicant.phone_number,
+        applicant.email || null,
+        applicant.assigned_zone || 'General',
+        cleanStatus,
+        cleanStatus === 'pending' ? null : updatedAt,
+        createdAt,
+        updatedAt
+      );
+    }
+  }
+
+  function fetchAllCollectorApplicationsWithSummary() {
+    syncMissingCollectorApplications();
+
+    const applications = db
+      .prepare(`
+        SELECT
+          ca.id,
+          ca.applicant_id,
+          COALESCE(NULLIF(u.full_name, ''), ca.applicant_name) AS applicant_name,
+          COALESCE(NULLIF(u.phone_number, ''), ca.phone_number) AS phone_number,
+          COALESCE(NULLIF(u.email, ''), ca.email) AS email,
+          COALESCE(NULLIF(ca.applied_zone, ''), NULLIF(u.assigned_zone, ''), 'General') AS applied_zone,
+          ca.status,
+          ca.reviewed_by_admin_id,
+          ca.reviewed_by_admin_name,
+          ca.rejection_reason,
+          ca.decision_at,
+          ca.created_at,
+          ca.updated_at
+        FROM collector_applications ca
+        LEFT JOIN users u ON u.id = ca.applicant_id
+        ORDER BY
+          CASE ca.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+          ca.created_at DESC
+      `)
+      .all() as Array<any>;
+
+    const summary = {
+      total: applications.length,
+      pending: applications.filter((a) => a.status === 'pending').length,
+      approved: applications.filter((a) => a.status === 'approved').length,
+      rejected: applications.filter((a) => a.status === 'rejected').length,
+    };
+
+    return { applications, summary };
+  }
+
   app.get('/api/admin/overview', requireAuth(['admin']), (req: AuthedRequest, res) => {
     try {
-      checkStaleSensors();
-    } catch {
-      // non-blocking
-    }
+      try {
+        checkStaleSensors();
+      } catch {
+        // non-blocking
+      }
 
     const users = db
       .prepare(`
@@ -3425,6 +4298,42 @@ Return JSON matching the schema:
     const complaints = attachComplaintHistory(rawComplaints);
     const locations = db.prepare('SELECT * FROM collection_locations ORDER BY created_at DESC').all();
 
+    const overdueThresholdMs = Date.now() - 24 * 60 * 60 * 1000;
+    const allComplaintCounts = db
+      .prepare('SELECT status, assigned_collector_id, created_at FROM waste_complaints')
+      .all() as Array<{ status: string; assigned_collector_id: string | null; created_at: number }>;
+
+    const approvedCollectors = (users as Array<any>).filter(
+      (u) =>
+        u.role === 'collector' &&
+        u.is_active === 1 &&
+        String(u.approval_status || 'approved').toLowerCase() === 'approved'
+    );
+
+    const complaintStats = {
+      total: allComplaintCounts.length,
+      newSubmitted: allComplaintCounts.filter((c) => c.status === 'Submitted').length,
+      pendingUnassigned: allComplaintCounts.filter(
+        (c) => !c.assigned_collector_id && !['Completed', 'Cancelled'].includes(c.status)
+      ).length,
+      assigned: allComplaintCounts.filter((c) => c.status === 'Assigned').length,
+      accepted: allComplaintCounts.filter((c) => c.status === 'Accepted').length,
+      inProgress: allComplaintCounts.filter((c) => c.status === 'In Progress').length,
+      completed: allComplaintCounts.filter((c) => c.status === 'Completed').length,
+      reportedIssue: allComplaintCounts.filter((c) => c.status === 'Reported Issue').length,
+      cancelled: allComplaintCounts.filter((c) => c.status === 'Cancelled').length,
+      overdue: allComplaintCounts.filter(
+        (c) => !['Completed', 'Cancelled'].includes(c.status) && c.created_at < overdueThresholdMs
+      ).length,
+      availableCollectors: approvedCollectors.filter((c) => Boolean(c.is_available)).length,
+      busyCollectors: approvedCollectors.filter((c) => !c.is_available).length,
+    };
+
+    const {
+      applications: collectorApplications,
+      summary: collectorApplicationSummary,
+    } = fetchAllCollectorApplicationsWithSummary();
+
     const activeBins = bins.filter((b) => b.operational_status === 'active');
     const kpis = {
       totalBins: bins.length,
@@ -3442,7 +4351,10 @@ Return JSON matching the schema:
 
     return res.json({
       kpis,
+      complaintStats,
       users,
+      collectorApplications,
+      collectorApplicationSummary,
       bins,
       assignments,
       collectionHistory,
@@ -3451,6 +4363,10 @@ Return JSON matching the schema:
       complaints,
       locations,
     });
+    } catch (err: any) {
+      console.error('Error loading admin overview:', err);
+      return res.status(500).json({ error: 'Failed to load administrator overview data.' });
+    }
   });
 
   app.post('/api/admin/collectors', requireAuth(['admin']), (req: AuthedRequest, res) => {
@@ -3513,12 +4429,314 @@ Return JSON matching the schema:
     }
   });
 
+  app.get('/api/admin/collector-applications', requireAuth(['admin']), (_req, res) => {
+    try {
+      const { applications, summary } = fetchAllCollectorApplicationsWithSummary();
+      return res.json({ applications, summary });
+    } catch (err: any) {
+      console.error('Error loading collector applications:', err);
+      return res.status(500).json({ error: 'Failed to load collector applications.' });
+    }
+  });
+
+  app.post('/api/admin/collector-applications/:id/approve', requireAuth(['admin']), (req: AuthedRequest, res) => {
+    try {
+      const applicationId = req.params.id;
+      const appRow = db
+        .prepare('SELECT * FROM collector_applications WHERE id = ?')
+        .get(applicationId) as any;
+
+      if (!appRow) {
+        return res.status(404).json({ error: 'Collector application not found.' });
+      }
+      if (appRow.applicant_id === req.user!.id) {
+        return res.status(400).json({ error: 'Administrators cannot approve their own application.' });
+      }
+      if (appRow.status !== 'pending') {
+        return res.status(409).json({
+          error: `This collector application has already been ${appRow.status}.`,
+        });
+      }
+
+      const applicantUser = db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(appRow.applicant_id) as unknown as DbUser | undefined;
+      if (!applicantUser) {
+        return res.status(404).json({ error: 'Applicant user account no longer exists.' });
+      }
+      if (applicantUser.role === 'admin') {
+        return res.status(400).json({
+          error: 'Administrator accounts cannot be modified through collector application approval.',
+        });
+      }
+
+      const now = Date.now();
+      const targetZone =
+        typeof req.body?.assignedZone === 'string' && req.body.assignedZone.trim()
+          ? req.body.assignedZone.trim()
+          : appRow.applied_zone || applicantUser.assigned_zone || 'General';
+
+      db.exec('BEGIN;');
+      try {
+        const appUpdate = db
+          .prepare(`
+            UPDATE collector_applications
+            SET status = 'approved',
+                applied_zone = ?,
+                reviewed_by_admin_id = ?,
+                reviewed_by_admin_name = ?,
+                rejection_reason = NULL,
+                decision_at = ?,
+                updated_at = ?
+            WHERE id = ? AND status = 'pending'
+          `)
+          .run(targetZone, req.user!.id, req.user!.full_name, now, now, applicationId);
+
+        if (appUpdate.changes === 0) {
+          db.exec('ROLLBACK;');
+          return res.status(409).json({
+            error: 'Collector application was already reviewed by another administrator.',
+          });
+        }
+
+        db.prepare(`
+          UPDATE users
+          SET role = 'collector',
+              assigned_zone = ?,
+              is_available = 1,
+              is_active = 1,
+              approval_status = 'approved',
+              updated_at = ?
+          WHERE id = ?
+        `).run(targetZone, now, appRow.applicant_id);
+
+        db.prepare(`
+          UPDATE notifications
+          SET status = 'RESOLVED', resolved_at = ?
+          WHERE notification_type = 'COLLECTOR_APPLICATION'
+            AND status = 'ACTIVE'
+            AND message LIKE ?
+        `).run(now, `%${appRow.phone_number}%`);
+
+        createOperationalNotification({
+          location: targetZone,
+          notificationType: 'COLLECTOR_APPLICATION_APPROVED',
+          priority: 'Info',
+          title: 'Collector Application Approved',
+          message: `Congratulations ${appRow.applicant_name}! Your collector application for ${targetZone} was approved by ${req.user!.full_name}. You can now access the Collector Dashboard and receive citizen complaints.`,
+          targetRole: 'collector',
+          targetUserId: appRow.applicant_id,
+          deferBroadcast: true,
+        });
+
+        writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: 'admin',
+          action: 'COLLECTOR_APPLICATION_APPROVED',
+          entityType: 'collector_application',
+          entityId: applicationId,
+          details: `Administrator ${req.user!.full_name} approved collector application ${applicationId} for ${appRow.applicant_name} (${targetZone}).`,
+        });
+
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
+
+      const updatedApplication = db
+        .prepare('SELECT * FROM collector_applications WHERE id = ?')
+        .get(applicationId);
+      const updatedUser = db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(appRow.applicant_id) as unknown as DbUser;
+
+      broadcastRealtime('notification:new', {
+        notificationType: 'COLLECTOR_APPLICATION_APPROVED',
+        targetRole: 'collector',
+        targetUserId: appRow.applicant_id,
+        applicationId,
+        timestamp: now,
+      });
+      broadcastRealtime('notification:updated', { applicationId, timestamp: now });
+      broadcastRealtime('collector_application:updated', {
+        applicationId,
+        userId: appRow.applicant_id,
+        status: 'approved',
+        timestamp: now,
+      });
+      broadcastRealtime('admin:updated', {
+        entity: 'users',
+        subEntity: 'collector_applications',
+        applicationId,
+        userId: appRow.applicant_id,
+        status: 'approved',
+        timestamp: now,
+      });
+
+      return res.json({
+        success: true,
+        application: updatedApplication,
+        user: sanitizeUser(updatedUser),
+      });
+    } catch (err: any) {
+      console.error('Error approving collector application:', err);
+      return res.status(500).json({ error: 'Failed to approve collector application.' });
+    }
+  });
+
+  app.post('/api/admin/collector-applications/:id/reject', requireAuth(['admin']), (req: AuthedRequest, res) => {
+    try {
+      const applicationId = req.params.id;
+      const appRow = db
+        .prepare('SELECT * FROM collector_applications WHERE id = ?')
+        .get(applicationId) as any;
+
+      if (!appRow) {
+        return res.status(404).json({ error: 'Collector application not found.' });
+      }
+      if (appRow.applicant_id === req.user!.id) {
+        return res.status(400).json({ error: 'Administrators cannot reject their own application.' });
+      }
+      if (appRow.status !== 'pending') {
+        return res.status(409).json({
+          error: `This collector application has already been ${appRow.status}.`,
+        });
+      }
+
+      const applicantUser = db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(appRow.applicant_id) as unknown as DbUser | undefined;
+      if (!applicantUser) {
+        return res.status(404).json({ error: 'Applicant user account no longer exists.' });
+      }
+
+      const rawReason = typeof req.body?.rejectionReason === 'string' ? req.body.rejectionReason.trim() : '';
+      const cleanReason =
+        rawReason.length > 0
+          ? rawReason.slice(0, 500)
+          : 'Application declined after administrator verification review.';
+
+      const now = Date.now();
+      const targetNotifRole: 'citizen' | 'collector' =
+        applicantUser.role === 'citizen' ? 'citizen' : 'collector';
+
+      db.exec('BEGIN;');
+      try {
+        const appUpdate = db
+          .prepare(`
+            UPDATE collector_applications
+            SET status = 'rejected',
+                reviewed_by_admin_id = ?,
+                reviewed_by_admin_name = ?,
+                rejection_reason = ?,
+                decision_at = ?,
+                updated_at = ?
+            WHERE id = ? AND status = 'pending'
+          `)
+          .run(req.user!.id, req.user!.full_name, cleanReason, now, now, applicationId);
+
+        if (appUpdate.changes === 0) {
+          db.exec('ROLLBACK;');
+          return res.status(409).json({
+            error: 'Collector application was already reviewed by another administrator.',
+          });
+        }
+
+        if (applicantUser.role === 'collector') {
+          db.prepare(`
+            UPDATE users
+            SET approval_status = 'rejected',
+                is_active = 0,
+                is_available = 0,
+                updated_at = ?
+            WHERE id = ?
+          `).run(now, appRow.applicant_id);
+
+          db.prepare('DELETE FROM sessions WHERE user_id = ?').run(appRow.applicant_id);
+        }
+
+        db.prepare(`
+          UPDATE notifications
+          SET status = 'RESOLVED', resolved_at = ?
+          WHERE notification_type = 'COLLECTOR_APPLICATION'
+            AND status = 'ACTIVE'
+            AND message LIKE ?
+        `).run(now, `%${appRow.phone_number}%`);
+
+        createOperationalNotification({
+          location: appRow.applied_zone,
+          notificationType: 'COLLECTOR_APPLICATION_REJECTED',
+          priority: 'Warning',
+          title: 'Collector Application Declined',
+          message: `Your collector application for ${appRow.applied_zone} was declined by ${req.user!.full_name}. Reason: ${cleanReason}`,
+          targetRole: targetNotifRole,
+          targetUserId: appRow.applicant_id,
+          deferBroadcast: true,
+        });
+
+        writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: 'admin',
+          action: 'COLLECTOR_APPLICATION_REJECTED',
+          entityType: 'collector_application',
+          entityId: applicationId,
+          details: `Administrator ${req.user!.full_name} rejected collector application ${applicationId} for ${appRow.applicant_name}. Reason: ${cleanReason}`,
+        });
+
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
+
+      const updatedApplication = db
+        .prepare('SELECT * FROM collector_applications WHERE id = ?')
+        .get(applicationId);
+
+      broadcastRealtime('notification:new', {
+        notificationType: 'COLLECTOR_APPLICATION_REJECTED',
+        targetRole: targetNotifRole,
+        targetUserId: appRow.applicant_id,
+        applicationId,
+        timestamp: now,
+      });
+      broadcastRealtime('notification:updated', { applicationId, timestamp: now });
+      broadcastRealtime('collector_application:updated', {
+        applicationId,
+        userId: appRow.applicant_id,
+        status: 'rejected',
+        timestamp: now,
+      });
+      broadcastRealtime('admin:updated', {
+        entity: 'users',
+        subEntity: 'collector_applications',
+        applicationId,
+        userId: appRow.applicant_id,
+        status: 'rejected',
+        timestamp: now,
+      });
+
+      return res.json({
+        success: true,
+        application: updatedApplication,
+      });
+    } catch (err: any) {
+      console.error('Error rejecting collector application:', err);
+      return res.status(500).json({ error: 'Failed to reject collector application.' });
+    }
+  });
+
   app.patch('/api/admin/users/:id', requireAuth(['admin']), (req: AuthedRequest, res) => {
-    const { role, assignedZone, isAvailable, isActive, approvalStatus } = req.body;
+    const { role, assignedZone, isAvailable, isActive, approvalStatus, rejectionReason } = req.body;
     const targetId = req.params.id;
     const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as unknown as DbUser | undefined;
     if (!existing) {
       return res.status(404).json({ error: 'User not found.' });
+    }
+
+    if (targetId === req.user!.id && approvalStatus && approvalStatus !== existing.approval_status) {
+      return res.status(400).json({ error: 'You cannot alter your own approval status.' });
     }
 
     const nextRole = ['citizen', 'collector', 'admin'].includes(role) ? role : existing.role;
@@ -3537,6 +4755,8 @@ Return JSON matching the schema:
     let nextAvail = typeof isAvailable === 'boolean' ? (isAvailable ? 1 : 0) : existing.is_available;
     if (approvalStatus === 'approved' && existing.approval_status === 'pending' && typeof isAvailable !== 'boolean') {
       nextAvail = 1;
+    } else if (approvalStatus === 'rejected') {
+      nextAvail = 0;
     }
 
     if (targetId === req.user!.id && (!nextActive || nextRole !== 'admin')) {
@@ -3544,33 +4764,114 @@ Return JSON matching the schema:
     }
 
     const now = Date.now();
-    db.prepare(`
-      UPDATE users
-      SET role = ?, assigned_zone = ?, is_available = ?, is_active = ?, approval_status = ?, updated_at = ?
-      WHERE id = ?
-    `).run(nextRole, nextZone, nextAvail, nextActive, nextApproval, now, targetId);
+    const cleanReason =
+      typeof rejectionReason === 'string' && rejectionReason.trim()
+        ? rejectionReason.trim().slice(0, 500)
+        : 'Application declined by administrator.';
+    let notifEmitted: { type: 'COLLECTOR_APPLICATION_APPROVED' | 'COLLECTOR_APPLICATION_REJECTED' } | null = null;
 
-    if (!nextActive || nextApproval !== 'approved') {
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
-    }
-
-    if (approvalStatus === 'approved' && existing.approval_status !== 'approved') {
+    db.exec('BEGIN;');
+    try {
       db.prepare(`
-        UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
-        WHERE notification_type = 'COLLECTOR_APPLICATION' AND status = 'ACTIVE' AND message LIKE ?
-      `).run(now, `%${existing.phone_number}%`);
+        UPDATE users
+        SET role = ?, assigned_zone = ?, is_available = ?, is_active = ?, approval_status = ?, updated_at = ?
+        WHERE id = ?
+      `).run(nextRole, nextZone, nextAvail, nextActive, nextApproval, now, targetId);
+
+      if (!nextActive || nextApproval !== 'approved') {
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+      }
+
+      if (approvalStatus === 'approved' && existing.approval_status !== 'approved') {
+        db.prepare(`
+          UPDATE collector_applications
+          SET status = 'approved',
+              applied_zone = ?,
+              reviewed_by_admin_id = ?,
+              reviewed_by_admin_name = ?,
+              rejection_reason = NULL,
+              decision_at = ?,
+              updated_at = ?
+          WHERE applicant_id = ? AND status = 'pending'
+        `).run(nextZone, req.user!.id, req.user!.full_name, now, now, targetId);
+
+        db.prepare(`
+          UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
+          WHERE notification_type = 'COLLECTOR_APPLICATION' AND status = 'ACTIVE' AND message LIKE ?
+        `).run(now, `%${existing.phone_number}%`);
+
+        if (nextRole === 'collector') {
+          createOperationalNotification({
+            location: nextZone,
+            notificationType: 'COLLECTOR_APPLICATION_APPROVED',
+            priority: 'Info',
+            title: 'Collector Application Approved',
+            message: `Congratulations ${existing.full_name}! Your collector account for ${nextZone} has been approved and activated by ${req.user!.full_name}.`,
+            targetRole: 'collector',
+            targetUserId: targetId,
+            deferBroadcast: true,
+          });
+          notifEmitted = { type: 'COLLECTOR_APPLICATION_APPROVED' };
+        }
+      } else if (approvalStatus === 'rejected' && existing.approval_status !== 'rejected') {
+        db.prepare(`
+          UPDATE collector_applications
+          SET status = 'rejected',
+              reviewed_by_admin_id = ?,
+              reviewed_by_admin_name = ?,
+              rejection_reason = ?,
+              decision_at = ?,
+              updated_at = ?
+          WHERE applicant_id = ? AND status = 'pending'
+        `).run(req.user!.id, req.user!.full_name, cleanReason, now, now, targetId);
+
+        db.prepare(`
+          UPDATE notifications SET status = 'RESOLVED', resolved_at = ?
+          WHERE notification_type = 'COLLECTOR_APPLICATION' AND status = 'ACTIVE' AND message LIKE ?
+        `).run(now, `%${existing.phone_number}%`);
+
+        createOperationalNotification({
+          location: nextZone,
+          notificationType: 'COLLECTOR_APPLICATION_REJECTED',
+          priority: 'Warning',
+          title: 'Collector Application Declined',
+          message: `Your collector application for ${nextZone} was declined by ${req.user!.full_name}. Reason: ${cleanReason}`,
+          targetRole: 'collector',
+          targetUserId: targetId,
+          deferBroadcast: true,
+        });
+        notifEmitted = { type: 'COLLECTOR_APPLICATION_REJECTED' };
+      }
+
+      writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: 'admin',
+        action: 'USER_UPDATED',
+        entityType: 'user',
+        entityId: targetId,
+        details: `Updated user ${existing.full_name} (role=${nextRole}, approval=${nextApproval}, active=${Boolean(nextActive)}).`,
+      });
+
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
     }
 
-    writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: 'admin',
-      action: 'USER_UPDATED',
-      entityType: 'user',
-      entityId: targetId,
-      details: `Updated user ${existing.full_name} (role=${nextRole}, approval=${nextApproval}, active=${Boolean(nextActive)}).`,
-    });
-
-    broadcastRealtime('admin:updated', { entity: 'users', targetId });
+    if (notifEmitted) {
+      broadcastRealtime('notification:new', {
+        notificationType: notifEmitted.type,
+        targetUserId: targetId,
+        timestamp: now,
+      });
+      broadcastRealtime('notification:updated', { userId: targetId, timestamp: now });
+      broadcastRealtime('collector_application:updated', {
+        userId: targetId,
+        status: nextApproval,
+        timestamp: now,
+      });
+    }
+    broadcastRealtime('admin:updated', { entity: 'users', subEntity: 'collector_applications', targetId });
     return res.json({ success: true });
   });
 
@@ -3632,7 +4933,7 @@ Return JSON matching the schema:
 
       const bins = db.prepare('SELECT * FROM bins ORDER BY bin_id ASC').all() as Array<any>;
       const collectors = db
-        .prepare("SELECT id, full_name, assigned_zone, is_available FROM users WHERE role = 'collector' ORDER BY full_name ASC")
+        .prepare("SELECT id, full_name, assigned_zone, is_available FROM users WHERE role = 'collector' AND LOWER(COALESCE(approval_status, 'approved')) = 'approved' ORDER BY full_name ASC")
         .all() as Array<any>;
 
       const completedComplaints = complaints.filter((c) => c.status === 'Completed');

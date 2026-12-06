@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Page } from '../types';
+import { Page, ApprovalStatus } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { useTranslation } from '../contexts/LanguageContext';
 import { validateIndianPhoneNumber } from '../utils/phoneValidation';
@@ -16,17 +16,30 @@ import {
   CheckCircle2,
   ShieldCheck,
   ArrowLeft,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 
 interface CollectorAuthPageProps {
   onNavigate: (page: Page) => void;
 }
 
+interface ApplicationStatusInfo {
+  id?: string;
+  applicantName?: string;
+  appliedZone?: string;
+  status: ApprovalStatus;
+  rejectionReason?: string | null;
+  reviewedByAdminName?: string | null;
+  decisionAt?: number | null;
+  createdAt?: number;
+}
+
 export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate }) => {
   const { setAuthenticatedSession } = useAuth();
   const { language, t } = useTranslation();
 
-  const [mode, setMode] = useState<'login' | 'apply'>('login');
+  const [mode, setMode] = useState<'login' | 'apply' | 'status'>('login');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -37,11 +50,13 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+  const [statusResult, setStatusResult] = useState<ApplicationStatusInfo | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setPendingNotice(null);
+    setStatusResult(null);
 
     const phoneCheck = validateIndianPhoneNumber(phoneNumber);
     if (!phoneCheck.isValid) {
@@ -49,12 +64,16 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
       return;
     }
 
-    if (!password || password.length < 8) {
-      setErrorMsg('Password must be at least 8 characters long.');
+    if (!password) {
+      setErrorMsg('Please enter your password.');
       return;
     }
 
     if (mode === 'apply') {
+      if (password.length < 8) {
+        setErrorMsg('Password must be at least 8 characters long.');
+        return;
+      }
       if (fullName.trim().length < 2) {
         setErrorMsg('Please enter your full name.');
         return;
@@ -67,7 +86,12 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
 
     setIsSubmitting(true);
     try {
-      const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/collector-register';
+      const endpoint =
+        mode === 'login'
+          ? '/api/auth/login'
+          : mode === 'apply'
+            ? '/api/auth/collector-register'
+            : '/api/auth/collector-application-status';
       const payload =
         mode === 'login'
           ? {
@@ -75,14 +99,19 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
               password,
               portalRole: 'collector',
             }
-          : {
-              phoneNumber: phoneCheck.formattedNumber,
-              fullName: fullName.trim(),
-              email: email.trim() || undefined,
-              assignedZone: assignedZone.trim() || 'General',
-              password,
-              languagePref: language,
-            };
+          : mode === 'apply'
+            ? {
+                phoneNumber: phoneCheck.formattedNumber,
+                fullName: fullName.trim(),
+                email: email.trim() || undefined,
+                assignedZone: assignedZone.trim() || 'General',
+                password,
+                languagePref: language,
+              }
+            : {
+                phoneNumber: phoneCheck.formattedNumber,
+                password,
+              };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -90,10 +119,52 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
         credentials: 'include',
         body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => ({}));
+      const rawText = await res.text();
+      let data: {
+        error?: string;
+        code?: string;
+        message?: string;
+        applicationStatus?: ApprovalStatus;
+        appliedZone?: string;
+        rejectionReason?: string | null;
+        decisionAt?: number | null;
+        application?: ApplicationStatusInfo;
+        user?: { role?: string } & Record<string, unknown>;
+        token?: string;
+      } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = {};
+        }
+      }
 
       if (!res.ok) {
-        setErrorMsg(data.error || `Authentication failed (HTTP ${res.status}).`);
+        if (data.applicationStatus === 'pending' || data.applicationStatus === 'rejected') {
+          setStatusResult({
+            status: data.applicationStatus,
+            appliedZone: data.appliedZone,
+            rejectionReason: data.rejectionReason || null,
+            decisionAt: data.decisionAt || null,
+          });
+        }
+        if (data.error) {
+          setErrorMsg(data.error);
+        } else if (res.status === 403) {
+          setErrorMsg(
+            'Access denied: ensure this account has the Collector role, is approved by an administrator, and is active.'
+          );
+        } else {
+          setErrorMsg(`Authentication failed (HTTP ${res.status}).`);
+        }
+        return;
+      }
+
+      if (mode === 'status') {
+        if (data.application) {
+          setStatusResult(data.application);
+        }
         return;
       }
 
@@ -107,7 +178,12 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
         return;
       }
 
-      setAuthenticatedSession(data.user, data.token);
+      if (!data.user || data.user.role !== 'collector') {
+        setErrorMsg('Access denied: only approved Collector accounts can access the Collector Dashboard.');
+        return;
+      }
+
+      setAuthenticatedSession(data.user as unknown as Parameters<typeof setAuthenticatedSession>[0], data.token);
       onNavigate('collector');
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Network error connecting to server.';
@@ -145,7 +221,7 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 space-y-6">
-          <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl">
+          <div className="grid grid-cols-3 p-1 bg-slate-100 rounded-xl">
             <button
               type="button"
               id="collector-auth-tab-login"
@@ -153,6 +229,7 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
                 setMode('login');
                 setErrorMsg(null);
                 setPendingNotice(null);
+                setStatusResult(null);
               }}
               className={`py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer ${
                 mode === 'login' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
@@ -167,6 +244,7 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
                 setMode('apply');
                 setErrorMsg(null);
                 setPendingNotice(null);
+                setStatusResult(null);
               }}
               className={`py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer ${
                 mode === 'apply' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
@@ -174,12 +252,95 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
             >
               Apply as Collector
             </button>
+            <button
+              type="button"
+              id="collector-auth-tab-status"
+              onClick={() => {
+                setMode('status');
+                setErrorMsg(null);
+                setPendingNotice(null);
+                setStatusResult(null);
+              }}
+              className={`py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer ${
+                mode === 'status' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Application Status
+            </button>
           </div>
 
           {errorMsg && (
             <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {statusResult && (
+            <div
+              className={`p-4 rounded-2xl border text-xs space-y-2 ${
+                statusResult.status === 'approved'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : statusResult.status === 'rejected'
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold flex items-center gap-1.5">
+                  {statusResult.status === 'approved' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                  ) : statusResult.status === 'rejected' ? (
+                    <XCircle className="w-4 h-4 text-rose-600" />
+                  ) : (
+                    <Clock className="w-4 h-4 text-amber-600" />
+                  )}
+                  <span>
+                    Application Status:{' '}
+                    {statusResult.status === 'approved'
+                      ? 'Approved'
+                      : statusResult.status === 'rejected'
+                        ? 'Rejected'
+                        : 'Pending Admin Review'}
+                  </span>
+                </span>
+                {statusResult.appliedZone && (
+                  <span className="font-mono text-[11px] font-semibold">
+                    Zone: {statusResult.appliedZone}
+                  </span>
+                )}
+              </div>
+
+              {statusResult.status === 'approved' && (
+                <p>
+                  Your collector account is approved and active. Switch to Collector Sign In to access your dashboard.
+                </p>
+              )}
+
+              {statusResult.status === 'pending' && (
+                <p>
+                  Your application is currently awaiting administrator review. You will be able to sign in once approved.
+                </p>
+              )}
+
+              {statusResult.status === 'rejected' && (
+                <div className="space-y-1">
+                  <p>
+                    <span className="font-bold">Decision Note: </span>
+                    <span>
+                      {statusResult.rejectionReason || 'Declined after administrator review.'}
+                    </span>
+                  </p>
+                  {statusResult.decisionAt && (
+                    <p className="font-mono text-[11px] opacity-80">
+                      Reviewed: {new Date(statusResult.decisionAt).toLocaleString()}
+                      {statusResult.reviewedByAdminName
+                        ? ` · By ${statusResult.reviewedByAdminName}`
+                        : ''}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -280,8 +441,8 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
                   id="collector-password-input"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Minimum 8 characters"
-                  minLength={8}
+                  placeholder={mode === 'apply' ? 'Minimum 8 characters' : 'Enter your password'}
+                  minLength={mode === 'apply' ? 8 : 1}
                   className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-emerald-500"
                   required
                 />
@@ -321,7 +482,9 @@ export const CollectorAuthPage: React.FC<CollectorAuthPageProps> = ({ onNavigate
                   ? t('loadingText')
                   : mode === 'apply'
                     ? 'Submit Collector Application'
-                    : 'Sign In to Collector Dashboard'}
+                    : mode === 'status'
+                      ? 'Check Application Status'
+                      : 'Sign In to Collector Dashboard'}
               </span>
               <ArrowRight className="w-4 h-4" />
             </button>

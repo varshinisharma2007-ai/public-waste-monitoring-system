@@ -29,6 +29,8 @@ import {
   ExternalLink,
   Phone,
   User,
+  AlertTriangle,
+  Send,
 } from 'lucide-react';
 
 interface CollectorDashboardProps {
@@ -91,9 +93,12 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
   // Notification Center filter
   const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'read' | 'assignments'>('all');
 
-  // Inline rejection & completion proof state per complaint
+  // Inline rejection, field issue, progress note & completion proof state per complaint
   const [rejectDraftOpenId, setRejectDraftOpenId] = useState<string | null>(null);
+  const [issueDraftOpenId, setIssueDraftOpenId] = useState<string | null>(null);
   const [rejectionReasons, setRejectionReasons] = useState<Record<string, string>>({});
+  const [issueReasons, setIssueReasons] = useState<Record<string, string>>({});
+  const [progressNotes, setProgressNotes] = useState<Record<string, string>>({});
   const [complaintBeforePhotos, setComplaintBeforePhotos] = useState<Record<string, string>>({});
   const [complaintAfterPhotos, setComplaintAfterPhotos] = useState<Record<string, string>>({});
   const [completionNotes, setCompletionNotes] = useState<Record<string, string>>({});
@@ -108,7 +113,7 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
   const [actionMsg, setActionMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadData = useCallback(async () => {
-    if (!user || (user.role !== 'collector' && user.role !== 'admin')) return;
+    if (!user || user.role !== 'collector') return;
     try {
       const [aRes, cRes, nRes] = await Promise.all([
         authFetch('/api/assignments'),
@@ -186,20 +191,42 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
     );
   }
 
-  if (user.role !== 'collector' && user.role !== 'admin') {
+  if (user.role !== 'collector') {
     return (
       <div className="max-w-xl mx-auto px-4 py-16">
         <div className="bg-white rounded-3xl border border-rose-200 p-8 text-center space-y-4">
           <Lock className="w-8 h-8 text-rose-600 mx-auto" />
           <h2 className="text-xl font-bold text-slate-900">{t('authAccessDenied')}</h2>
-          <p className="text-sm text-slate-600">{t('authAccessDeniedDesc')}</p>
-          <button
-            type="button"
-            onClick={() => onNavigate('collector-auth')}
-            className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
-          >
-            Go to Collector Login Portal
-          </button>
+          <p className="text-sm text-slate-600">
+            The Collector Dispatch Workspace is restricted exclusively to approved municipal collector accounts.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {user.role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('admin')}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Return to Admin Console
+              </button>
+            )}
+            {user.role === 'citizen' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('citizen')}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Return to Citizen Portal
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('collector-auth')}
+              className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
+            >
+              Collector Login Portal
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -303,7 +330,7 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
 
   const handleComplaintAction = async (
     complaintId: string,
-    action: 'accept' | 'reject' | 'start' | 'complete'
+    action: 'accept' | 'reject' | 'start' | 'progress_update' | 'report_issue' | 'complete'
   ) => {
     setActionMsg(null);
 
@@ -318,11 +345,33 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
       }
     }
 
-    if (action === 'complete') {
-      if (!complaintBeforePhotos[complaintId] || !complaintAfterPhotos[complaintId]) {
+    if (action === 'report_issue') {
+      const reason = (issueReasons[complaintId] || '').trim();
+      if (reason.length < 3) {
         setActionMsg({
           type: 'error',
-          text: 'Upload both Before-Collection and After-Collection proof photos to complete this complaint.',
+          text: 'Please describe the field issue (at least 3 characters) before submitting.',
+        });
+        return;
+      }
+    }
+
+    if (action === 'progress_update') {
+      const note = (progressNotes[complaintId] || '').trim();
+      if (note.length < 3) {
+        setActionMsg({
+          type: 'error',
+          text: 'Please enter a progress update note (at least 3 characters).',
+        });
+        return;
+      }
+    }
+
+    if (action === 'complete') {
+      if (!complaintAfterPhotos[complaintId]) {
+        setActionMsg({
+          type: 'error',
+          text: 'Please upload the After-Cleaning completion proof photo to mark this complaint completed.',
         });
         return;
       }
@@ -336,9 +385,13 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
         body: JSON.stringify({
           action,
           rejectionReason: rejectionReasons[complaintId] || '',
-          beforePhotoUrl: complaintBeforePhotos[complaintId],
-          afterPhotoUrl: complaintAfterPhotos[complaintId],
-          completionNotes: completionNotes[complaintId] || '',
+          issueReason: issueReasons[complaintId] || '',
+          beforePhotoUrl: complaintBeforePhotos[complaintId] || undefined,
+          afterPhotoUrl: complaintAfterPhotos[complaintId] || undefined,
+          completionNotes:
+            action === 'progress_update'
+              ? progressNotes[complaintId] || ''
+              : completionNotes[complaintId] || '',
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -347,12 +400,20 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
         return;
       }
       setRejectDraftOpenId(null);
+      setIssueDraftOpenId(null);
+      if (action === 'progress_update') {
+        setProgressNotes((prev) => ({ ...prev, [complaintId]: '' }));
+      }
       setActionMsg({
         type: 'success',
         text:
           action === 'reject'
             ? `Complaint ${complaintId} declined and returned to Admin dispatch queue.`
-            : `Complaint ${complaintId} updated to ${data.complaint?.status}.`,
+            : action === 'report_issue'
+              ? `Field issue logged on complaint ${complaintId} and escalated to Admin.`
+              : action === 'progress_update'
+                ? `Progress update published for complaint ${complaintId}.`
+                : `Complaint ${complaintId} updated to ${data.complaint?.status}.`,
       });
       await Promise.all([loadData(), refreshNotifCount()]);
     } finally {
@@ -389,6 +450,7 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
   const pendingAcceptanceComplaints = complaints.filter((c) => c.status === 'Assigned');
   const acceptedComplaints = complaints.filter((c) => c.status === 'Accepted');
   const inProgressComplaints = complaints.filter((c) => c.status === 'In Progress');
+  const reportedIssueComplaints = complaints.filter((c) => c.status === 'Reported Issue');
   const completedComplaints = complaints.filter((c) => c.status === 'Completed');
 
   const activeBinAssignments = assignments.filter((a) =>
@@ -400,7 +462,11 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
   const readNotifs = notifications.filter((n) => Boolean(n.is_read));
 
   const filteredComplaints = complaints.filter((c) => {
-    if (complaintFilter !== 'ALL' && c.status !== complaintFilter) return false;
+    if (complaintFilter === 'ACTIVE_TASKS') {
+      if (!['Accepted', 'In Progress', 'Reported Issue'].includes(c.status)) return false;
+    } else if (complaintFilter !== 'ALL' && c.status !== complaintFilter) {
+      return false;
+    }
     if (complaintSearch.trim()) {
       const q = complaintSearch.toLowerCase();
       return (
@@ -421,7 +487,9 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
     if (notifFilter === 'unread') return !n.is_read;
     if (notifFilter === 'read') return Boolean(n.is_read);
     if (notifFilter === 'assignments') {
-      return ['COMPLAINT_ASSIGNED', 'COLLECTION_ASSIGNED'].includes(n.notification_type);
+      return ['COMPLAINT_ASSIGNED', 'COLLECTION_ASSIGNED', 'COMPLAINT_REASSIGNED'].includes(
+        n.notification_type
+      );
     }
     return true;
   });
@@ -445,7 +513,7 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
       id: 'complaints',
       label: 'Assigned Complaints',
       icon: ClipboardList,
-      badge: complaints.filter((c) => c.status !== 'Completed').length,
+      badge: complaints.filter((c) => !['Completed', 'Cancelled'].includes(c.status)).length,
     },
     {
       id: 'notifications',
@@ -475,10 +543,14 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
         return 'bg-blue-50 text-blue-800 border-blue-200';
       case 'In Progress':
         return 'bg-slate-900 text-white border-slate-900';
+      case 'Reported Issue':
+        return 'bg-orange-50 text-orange-800 border-orange-200';
       case 'Completed':
         return 'bg-emerald-50 text-emerald-800 border-emerald-200';
       case 'Rejected':
         return 'bg-rose-50 text-rose-800 border-rose-200';
+      case 'Cancelled':
+        return 'bg-slate-200 text-slate-700 border-slate-300';
       default:
         return 'bg-slate-100 text-slate-700 border-slate-200';
     }
@@ -791,9 +863,17 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                   <div className="flex flex-wrap gap-1.5">
                     {[
                       { id: 'ALL', label: `All (${complaints.length})` },
-                      { id: 'Assigned', label: `Pending (${pendingAcceptanceComplaints.length})` },
+                      {
+                        id: 'Assigned',
+                        label: `New Assignments (${pendingAcceptanceComplaints.length})`,
+                      },
+                      {
+                        id: 'ACTIVE_TASKS',
+                        label: `My Active Tasks (${acceptedComplaints.length + inProgressComplaints.length + reportedIssueComplaints.length})`,
+                      },
                       { id: 'Accepted', label: `Accepted (${acceptedComplaints.length})` },
                       { id: 'In Progress', label: `In Progress (${inProgressComplaints.length})` },
+                      { id: 'Reported Issue', label: `Issues (${reportedIssueComplaints.length})` },
                       { id: 'Completed', label: `Completed (${completedComplaints.length})` },
                     ].map((st) => (
                       <button
@@ -929,6 +1009,17 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                             <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                             <span>{activeSelectedComplaint.location_text}</span>
                           </div>
+                          {activeSelectedComplaint.latitude !== null &&
+                            activeSelectedComplaint.longitude !== null && (
+                              <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                {activeSelectedComplaint.latitude.toFixed(6)},{' '}
+                                {activeSelectedComplaint.longitude.toFixed(6)}
+                                {activeSelectedComplaint.gps_accuracy_meters !== null &&
+                                activeSelectedComplaint.gps_accuracy_meters !== undefined
+                                  ? ` (±${Number(activeSelectedComplaint.gps_accuracy_meters).toFixed(1)}m)`
+                                  : ''}
+                              </div>
+                            )}
                         </div>
                       </div>
 
@@ -942,13 +1033,49 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                       )}
 
                       {activeSelectedComplaint.photo_data_url && (
-                        <div className="space-y-1.5">
+                        <div className="space-y-2">
                           <span className="font-bold text-slate-700 block">Citizen Uploaded Waste Photo</span>
                           <img
                             src={activeSelectedComplaint.photo_data_url}
                             alt={`Waste at ${activeSelectedComplaint.location_text}`}
                             className="w-full max-h-60 object-cover rounded-2xl border border-slate-200"
                           />
+                          {activeSelectedComplaint.photo_metadata && (
+                            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] text-slate-700 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold text-slate-900">
+                                  {activeSelectedComplaint.photo_metadata.source === 'camera'
+                                    ? 'Live Camera Capture'
+                                    : 'Gallery Upload'}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  {activeSelectedComplaint.photo_metadata.captureDate} ·{' '}
+                                  {activeSelectedComplaint.photo_metadata.captureTime}
+                                </span>
+                              </div>
+                              {activeSelectedComplaint.photo_metadata.latitude !== null &&
+                              activeSelectedComplaint.photo_metadata.longitude !== null ? (
+                                <div className="font-mono text-[11px] text-emerald-800 tabular-nums">
+                                  Photo GPS: {activeSelectedComplaint.photo_metadata.latitude.toFixed(6)},{' '}
+                                  {activeSelectedComplaint.photo_metadata.longitude.toFixed(6)}
+                                  {activeSelectedComplaint.photo_metadata.accuracyMeters !== null
+                                    ? ` (±${activeSelectedComplaint.photo_metadata.accuracyMeters.toFixed(1)}m)`
+                                    : ''}
+                                </div>
+                              ) : (
+                                <div className="text-amber-800">
+                                  {activeSelectedComplaint.photo_metadata.gpsNote ||
+                                    'GPS tagging unavailable for this photo.'}
+                                </div>
+                              )}
+                              {activeSelectedComplaint.photo_metadata.gpsStatus ===
+                                'current_location_for_gallery' && (
+                                <div className="text-[10px] text-amber-800">
+                                  Tagged using current complaint location (original gallery capture GPS may differ).
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -959,8 +1086,19 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                         compact
                       />
 
+                      {activeSelectedComplaint.status === 'Reported Issue' &&
+                        activeSelectedComplaint.rejected_reason && (
+                          <div className="p-3.5 rounded-2xl bg-orange-50 border border-orange-200 text-orange-900 space-y-1">
+                            <div className="font-bold flex items-center gap-1.5">
+                              <AlertTriangle className="w-4 h-4 text-orange-600" />
+                              <span>Reported Field Issue</span>
+                            </div>
+                            <p>{activeSelectedComplaint.rejected_reason}</p>
+                          </div>
+                        )}
+
                       {/* Action Bar */}
-                      {activeSelectedComplaint.status !== 'Completed' && (
+                      {!['Completed', 'Cancelled'].includes(activeSelectedComplaint.status) && (
                         <div className="space-y-4 pt-2 border-t border-slate-100">
                           <div className="flex flex-wrap gap-2.5">
                             {activeSelectedComplaint.status === 'Assigned' && (
@@ -977,11 +1115,12 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                                 <button
                                   type="button"
                                   disabled={busyId === activeSelectedComplaint.id}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    setIssueDraftOpenId(null);
                                     setRejectDraftOpenId((prev) =>
                                       prev === activeSelectedComplaint.id ? null : activeSelectedComplaint.id
-                                    )
-                                  }
+                                    );
+                                  }}
                                   className="px-4 py-2 rounded-xl border border-rose-300 text-rose-700 hover:bg-rose-50 font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                                 >
                                   <XCircle className="w-4 h-4" />
@@ -999,6 +1138,23 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                               >
                                 <Play className="w-4 h-4" />
                                 <span>Start Collection</span>
+                              </button>
+                            )}
+
+                            {['Assigned', 'Accepted', 'In Progress'].includes(activeSelectedComplaint.status) && (
+                              <button
+                                type="button"
+                                disabled={busyId === activeSelectedComplaint.id}
+                                onClick={() => {
+                                  setRejectDraftOpenId(null);
+                                  setIssueDraftOpenId((prev) =>
+                                    prev === activeSelectedComplaint.id ? null : activeSelectedComplaint.id
+                                  );
+                                }}
+                                className="px-4 py-2 rounded-xl border border-orange-300 text-orange-800 hover:bg-orange-50 font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <AlertTriangle className="w-4 h-4" />
+                                <span>Report Issue</span>
                               </button>
                             )}
                           </div>
@@ -1042,17 +1198,88 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
                               </div>
                             )}
 
-                          {/* Verified Before / After Proof Form */}
+                          {/* Inline Report Field Issue Form */}
+                          {issueDraftOpenId === activeSelectedComplaint.id &&
+                            ['Assigned', 'Accepted', 'In Progress'].includes(activeSelectedComplaint.status) && (
+                              <div className="p-4 rounded-2xl bg-orange-50 border border-orange-200 space-y-3">
+                                <label className="font-bold text-orange-900 block">
+                                  Describe Field Issue (Required — Notifies Admin &amp; Citizen)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={issueReasons[activeSelectedComplaint.id] || ''}
+                                  onChange={(e) =>
+                                    setIssueReasons((prev) => ({
+                                      ...prev,
+                                      [activeSelectedComplaint.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="e.g. Road blocked for construction, locked gate, hazardous waste..."
+                                  className="w-full px-3 py-2 rounded-xl border border-orange-300 bg-white text-xs"
+                                />
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={busyId === activeSelectedComplaint.id}
+                                    onClick={() => handleComplaintAction(activeSelectedComplaint.id, 'report_issue')}
+                                    className="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    Submit Field Issue
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setIssueDraftOpenId(null)}
+                                    className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 font-bold cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                          {/* Live Field Progress Note Bar */}
                           {['Accepted', 'In Progress'].includes(activeSelectedComplaint.status) && (
+                            <div className="p-3.5 rounded-2xl bg-blue-50/60 border border-blue-200 space-y-2">
+                              <label className="font-bold text-slate-800 block">
+                                Post Live Progress Update (Visible to Citizen &amp; Admin)
+                              </label>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="text"
+                                  value={progressNotes[activeSelectedComplaint.id] || ''}
+                                  onChange={(e) =>
+                                    setProgressNotes((prev) => ({
+                                      ...prev,
+                                      [activeSelectedComplaint.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="e.g. Truck arrived on site, clearing wet waste first..."
+                                  className="flex-1 px-3 py-2 rounded-xl border border-blue-200 bg-white text-xs"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={busyId === activeSelectedComplaint.id}
+                                  onClick={() => handleComplaintAction(activeSelectedComplaint.id, 'progress_update')}
+                                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                                >
+                                  <Send className="w-3.5 h-3.5" />
+                                  <span>Send Progress Note</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Completion Evidence Upload (After-Cleaning Photo Required, Before Optional) */}
+                          {['Accepted', 'In Progress', 'Reported Issue'].includes(activeSelectedComplaint.status) && (
                             <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
                               <div className="font-bold text-slate-900 flex items-center gap-1.5">
                                 <Camera className="w-4 h-4 text-emerald-600" />
-                                <span>Completion Evidence Upload (Before &amp; After Photos Required)</span>
+                                <span>Completion Evidence Upload (After-Cleaning Photo Required)</span>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
                                   <label className="font-bold text-slate-800 block">
-                                    1. Before-Collection Photo *
+                                    1. Before-Collection Photo (Optional)
                                   </label>
                                   <input
                                     type="file"
@@ -1079,7 +1306,7 @@ export const CollectorDashboard: React.FC<CollectorDashboardProps> = ({
 
                                 <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
                                   <label className="font-bold text-slate-800 block">
-                                    2. After-Collection Photo *
+                                    2. After-Cleaning Proof Photo (Required) *
                                   </label>
                                   <input
                                     type="file"

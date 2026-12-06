@@ -14,7 +14,32 @@ const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
 
-const SERVER_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function loadOrCreateSessionSecret(): string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+  const secretPath = path.join(DATA_DIR, '.session_secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+      if (existing.length >= 32) {
+        return existing;
+      }
+    }
+  } catch {
+    // fallback to generating a new secret below
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // non-fatal if filesystem is read-only
+  }
+  return generated;
+}
+
+const SERVER_SECRET = loadOrCreateSessionSecret();
 
 export function hashValue(value: string): string {
   return crypto.createHmac('sha256', SERVER_SECRET).update(value).digest('hex');
@@ -366,6 +391,305 @@ function runCollectorComplaintMigration() {
 
 runCollectorComplaintMigration();
 
+function runComplaintLifecycleV5Migration() {
+  const alreadyMigrated = db
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'v5_complaint_lifecycle_and_notifications'")
+    .get() as { key: string } | undefined;
+
+  if (alreadyMigrated) return;
+
+  const now = Date.now();
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN;');
+  try {
+    const wcTable = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='waste_complaints'")
+      .get() as { sql?: string } | undefined;
+
+    if (wcTable && (!wcTable.sql || !wcTable.sql.includes("'Reported Issue'"))) {
+      db.exec(`
+        CREATE TABLE waste_complaints_v5 (
+          id TEXT PRIMARY KEY,
+          citizen_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          citizen_name TEXT NOT NULL,
+          citizen_phone TEXT NOT NULL,
+          title TEXT NOT NULL,
+          waste_category TEXT NOT NULL,
+          description TEXT NOT NULL,
+          location_text TEXT NOT NULL,
+          latitude REAL,
+          longitude REAL,
+          zone TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'Medium' CHECK(priority IN ('Critical', 'High', 'Medium', 'Low')),
+          photo_data_url TEXT,
+          status TEXT NOT NULL CHECK(status IN ('Submitted', 'Assigned', 'Accepted', 'In Progress', 'Completed', 'Rejected', 'Cancelled', 'Reported Issue')),
+          assigned_collector_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          assigned_collector_name TEXT,
+          assigned_collector_phone TEXT,
+          before_photo_url TEXT,
+          completion_photo_url TEXT,
+          completion_notes TEXT,
+          rejected_reason TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          accepted_at INTEGER,
+          started_at INTEGER,
+          completed_at INTEGER
+        );
+      `);
+      db.exec(`
+        INSERT INTO waste_complaints_v5 (
+          id, citizen_id, citizen_name, citizen_phone, title, waste_category,
+          description, location_text, latitude, longitude, zone, priority, photo_data_url,
+          status, assigned_collector_id, assigned_collector_name, assigned_collector_phone,
+          before_photo_url, completion_photo_url, completion_notes, rejected_reason,
+          created_at, updated_at, accepted_at, started_at, completed_at
+        )
+        SELECT id, citizen_id, citizen_name, citizen_phone, title, waste_category,
+               description, location_text, latitude, longitude, zone, priority, photo_data_url,
+               status, assigned_collector_id, assigned_collector_name, assigned_collector_phone,
+               before_photo_url, completion_photo_url, completion_notes, rejected_reason,
+               created_at, updated_at, accepted_at, started_at, completed_at
+        FROM waste_complaints;
+      `);
+      db.exec('DROP TABLE waste_complaints;');
+      db.exec('ALTER TABLE waste_complaints_v5 RENAME TO waste_complaints;');
+    }
+
+    const notifTable = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='notifications'")
+      .get() as { sql?: string } | undefined;
+
+    if (notifTable && (!notifTable.sql || !notifTable.sql.includes("'COMPLAINT_CANCELLED'"))) {
+      db.exec(`
+        CREATE TABLE notifications_v5 (
+          id TEXT PRIMARY KEY,
+          bin_id TEXT REFERENCES bins(bin_id) ON DELETE CASCADE,
+          location TEXT,
+          waste_category TEXT,
+          capacity_reading INTEGER,
+          notification_type TEXT NOT NULL CHECK(notification_type IN (
+            'ALMOST_FULL',
+            'CRITICAL_FULL_BIN',
+            'SENSOR_OFFLINE',
+            'COLLECTION_ASSIGNED',
+            'COLLECTION_COMPLETED',
+            'BIN_CLEARED',
+            'COMPLAINT_UPDATE',
+            'NEW_COMPLAINT',
+            'COMPLAINT_ASSIGNED',
+            'COMPLAINT_ACCEPTED',
+            'COMPLAINT_REJECTED',
+            'COMPLAINT_IN_PROGRESS',
+            'COMPLAINT_COMPLETED',
+            'COMPLAINT_ISSUE_REPORTED',
+            'COMPLAINT_CANCELLED',
+            'COMPLAINT_REASSIGNED',
+            'COLLECTOR_APPLICATION'
+          )),
+          priority TEXT NOT NULL CHECK(priority IN ('Critical', 'High', 'Warning', 'Info')),
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          target_role TEXT CHECK(target_role IN ('admin', 'collector', 'citizen', 'all')),
+          target_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          related_assignment_id TEXT REFERENCES collection_assignments(id) ON DELETE SET NULL,
+          complaint_id TEXT REFERENCES waste_complaints(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'RESOLVED')),
+          created_at INTEGER NOT NULL,
+          resolved_at INTEGER
+        );
+      `);
+      db.exec(`
+        INSERT INTO notifications_v5 (
+          id, bin_id, location, waste_category, capacity_reading,
+          notification_type, priority, title, message,
+          target_role, target_user_id, related_assignment_id, complaint_id,
+          status, created_at, resolved_at
+        )
+        SELECT id, bin_id, location, waste_category, capacity_reading,
+               notification_type, priority, title, message,
+               target_role, target_user_id, related_assignment_id, complaint_id,
+               status, created_at, resolved_at
+        FROM notifications;
+      `);
+      db.exec('DROP TABLE notifications;');
+      db.exec('ALTER TABLE notifications_v5 RENAME TO notifications;');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_notifications_status_time ON notifications(status, created_at DESC);');
+    }
+
+    db.prepare('INSERT INTO schema_migrations (key, applied_at) VALUES (?, ?)').run(
+      'v5_complaint_lifecycle_and_notifications',
+      now
+    );
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+runComplaintLifecycleV5Migration();
+
+function runCollectorApplicationsV6Migration() {
+  const alreadyMigrated = db
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'v6_collector_applications'")
+    .get() as { key: string } | undefined;
+
+  if (alreadyMigrated) return;
+
+  const now = Date.now();
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN;');
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS collector_applications (
+        id TEXT PRIMARY KEY,
+        applicant_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        applicant_name TEXT NOT NULL,
+        phone_number TEXT NOT NULL,
+        email TEXT,
+        applied_zone TEXT NOT NULL DEFAULT 'General',
+        status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')),
+        reviewed_by_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_by_admin_name TEXT,
+        rejection_reason TEXT,
+        decision_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_collector_apps_applicant
+        ON collector_applications(applicant_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_collector_apps_status_time
+        ON collector_applications(status, created_at DESC);
+    `);
+
+    const usersTableExists = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
+      .get();
+
+    if (usersTableExists) {
+      const existingCollectors = db
+        .prepare(`
+          SELECT id, full_name, phone_number, email, assigned_zone, approval_status, created_at, updated_at
+          FROM users
+          WHERE role = 'collector' OR approval_status IN ('pending', 'rejected')
+        `)
+        .all() as Array<any>;
+
+      const hasAppStmt = db.prepare('SELECT id FROM collector_applications WHERE applicant_id = ? LIMIT 1');
+      const insAppStmt = db.prepare(`
+        INSERT INTO collector_applications (
+          id, applicant_id, applicant_name, phone_number, email, applied_zone,
+          status, reviewed_by_admin_id, reviewed_by_admin_name, rejection_reason,
+          decision_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+      `);
+
+      for (const u of existingCollectors) {
+        if (!hasAppStmt.get(u.id)) {
+          const cleanStatus =
+            u.approval_status === 'approved' || u.approval_status === 'rejected'
+              ? u.approval_status
+              : 'pending';
+          const createdTs = Number(u.created_at) || now;
+          const updatedTs = Number(u.updated_at) || createdTs;
+          const decisionTs = cleanStatus === 'pending' ? null : updatedTs;
+          insAppStmt.run(
+            `app-${createdTs}-${crypto.randomBytes(3).toString('hex')}`,
+            u.id,
+            u.full_name,
+            u.phone_number,
+            u.email || null,
+            u.assigned_zone || 'General',
+            cleanStatus,
+            decisionTs,
+            createdTs,
+            updatedTs
+          );
+        }
+      }
+    }
+
+    const notifTable = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='notifications'")
+      .get() as { sql?: string } | undefined;
+
+    if (notifTable && (!notifTable.sql || !notifTable.sql.includes("'COLLECTOR_APPLICATION_APPROVED'"))) {
+      db.exec(`
+        CREATE TABLE notifications_v6 (
+          id TEXT PRIMARY KEY,
+          bin_id TEXT REFERENCES bins(bin_id) ON DELETE CASCADE,
+          location TEXT,
+          waste_category TEXT,
+          capacity_reading INTEGER,
+          notification_type TEXT NOT NULL CHECK(notification_type IN (
+            'ALMOST_FULL',
+            'CRITICAL_FULL_BIN',
+            'SENSOR_OFFLINE',
+            'COLLECTION_ASSIGNED',
+            'COLLECTION_COMPLETED',
+            'BIN_CLEARED',
+            'COMPLAINT_UPDATE',
+            'NEW_COMPLAINT',
+            'COMPLAINT_ASSIGNED',
+            'COMPLAINT_ACCEPTED',
+            'COMPLAINT_REJECTED',
+            'COMPLAINT_IN_PROGRESS',
+            'COMPLAINT_COMPLETED',
+            'COMPLAINT_ISSUE_REPORTED',
+            'COMPLAINT_CANCELLED',
+            'COMPLAINT_REASSIGNED',
+            'COLLECTOR_APPLICATION',
+            'COLLECTOR_APPLICATION_APPROVED',
+            'COLLECTOR_APPLICATION_REJECTED'
+          )),
+          priority TEXT NOT NULL CHECK(priority IN ('Critical', 'High', 'Warning', 'Info')),
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          target_role TEXT CHECK(target_role IN ('admin', 'collector', 'citizen', 'all')),
+          target_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          related_assignment_id TEXT REFERENCES collection_assignments(id) ON DELETE SET NULL,
+          complaint_id TEXT REFERENCES waste_complaints(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'RESOLVED')),
+          created_at INTEGER NOT NULL,
+          resolved_at INTEGER
+        );
+      `);
+      db.exec(`
+        INSERT INTO notifications_v6 (
+          id, bin_id, location, waste_category, capacity_reading,
+          notification_type, priority, title, message,
+          target_role, target_user_id, related_assignment_id, complaint_id,
+          status, created_at, resolved_at
+        )
+        SELECT id, bin_id, location, waste_category, capacity_reading,
+               notification_type, priority, title, message,
+               target_role, target_user_id, related_assignment_id, complaint_id,
+               status, created_at, resolved_at
+        FROM notifications;
+      `);
+      db.exec('DROP TABLE notifications;');
+      db.exec('ALTER TABLE notifications_v6 RENAME TO notifications;');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_notifications_status_time ON notifications(status, created_at DESC);');
+    }
+
+    db.prepare('INSERT INTO schema_migrations (key, applied_at) VALUES (?, ?)').run(
+      'v6_collector_applications',
+      now
+    );
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+runCollectorApplicationsV6Migration();
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
@@ -383,6 +707,28 @@ db.exec(`
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS collector_applications (
+    id TEXT PRIMARY KEY,
+    applicant_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    applicant_name TEXT NOT NULL,
+    phone_number TEXT NOT NULL,
+    email TEXT,
+    applied_zone TEXT NOT NULL DEFAULT 'General',
+    status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')),
+    reviewed_by_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    reviewed_by_admin_name TEXT,
+    rejection_reason TEXT,
+    decision_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_collector_apps_applicant
+    ON collector_applications(applicant_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_collector_apps_status_time
+    ON collector_applications(status, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -506,10 +852,12 @@ db.exec(`
     location_text TEXT NOT NULL,
     latitude REAL,
     longitude REAL,
+    gps_accuracy_meters REAL,
     zone TEXT NOT NULL,
     priority TEXT NOT NULL DEFAULT 'Medium' CHECK(priority IN ('Critical', 'High', 'Medium', 'Low')),
     photo_data_url TEXT,
-    status TEXT NOT NULL CHECK(status IN ('Submitted', 'Assigned', 'Accepted', 'In Progress', 'Completed', 'Rejected')),
+    photo_metadata_json TEXT,
+    status TEXT NOT NULL CHECK(status IN ('Submitted', 'Assigned', 'Accepted', 'In Progress', 'Completed', 'Rejected', 'Cancelled', 'Reported Issue')),
     assigned_collector_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     assigned_collector_name TEXT,
     assigned_collector_phone TEXT,
@@ -560,7 +908,12 @@ db.exec(`
       'COMPLAINT_REJECTED',
       'COMPLAINT_IN_PROGRESS',
       'COMPLAINT_COMPLETED',
-      'COLLECTOR_APPLICATION'
+      'COMPLAINT_ISSUE_REPORTED',
+      'COMPLAINT_CANCELLED',
+      'COMPLAINT_REASSIGNED',
+      'COLLECTOR_APPLICATION',
+      'COLLECTOR_APPLICATION_APPROVED',
+      'COLLECTOR_APPLICATION_REJECTED'
     )),
     priority TEXT NOT NULL CHECK(priority IN ('Critical', 'High', 'Warning', 'Info')),
     title TEXT NOT NULL,
@@ -598,6 +951,38 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_audit_logs_time
     ON audit_logs(created_at DESC);
 `);
+
+function runComplaintGpsMetadataV7Migration() {
+  const alreadyMigrated = db
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'v7_complaint_gps_and_photo_metadata'")
+    .get() as { key: string } | undefined;
+
+  if (alreadyMigrated) return;
+
+  const now = Date.now();
+  const cols = db.prepare('PRAGMA table_info(waste_complaints)').all() as Array<{ name: string }>;
+  const colNames = new Set(cols.map((c) => c.name));
+
+  db.exec('BEGIN;');
+  try {
+    if (!colNames.has('gps_accuracy_meters')) {
+      db.exec('ALTER TABLE waste_complaints ADD COLUMN gps_accuracy_meters REAL;');
+    }
+    if (!colNames.has('photo_metadata_json')) {
+      db.exec('ALTER TABLE waste_complaints ADD COLUMN photo_metadata_json TEXT;');
+    }
+    db.prepare('INSERT INTO schema_migrations (key, applied_at) VALUES (?, ?)').run(
+      'v7_complaint_gps_and_photo_metadata',
+      now
+    );
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+runComplaintGpsMetadataV7Migration();
 
 export interface DbUser {
   id: string;

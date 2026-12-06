@@ -150,7 +150,11 @@ export const NotificationsDashboardPage: React.FC<NotificationsDashboardPageProp
     if (n.priority === 'High' || n.priority === 'Warning') {
       return <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />;
     }
-    if (n.notification_type === 'BIN_CLEARED' || n.notification_type === 'COLLECTION_COMPLETED') {
+    if (
+      n.notification_type === 'BIN_CLEARED' ||
+      n.notification_type === 'COLLECTION_COMPLETED' ||
+      n.notification_type === 'COLLECTOR_APPLICATION_APPROVED'
+    ) {
       return <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />;
     }
     return <Info className="w-5 h-5 text-blue-600 shrink-0" />;
