@@ -1,6 +1,6 @@
 {
   "name": "SmartWaste AI",
   "description": "AI-Powered Smart Waste Classification, IoT Bin Telemetry & Operational Collection Management System.",
-  "requestFramePermissions": ["camera"],
+  "requestFramePermissions": ["camera", "geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

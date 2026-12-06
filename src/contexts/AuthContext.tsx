@@ -47,6 +47,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [lastBinEvent, setLastBinEvent] = useState<BinRealtimeEventPayload | null>(null);
 
   const tokenRef = useRef<string | null>(null);
+  const hasUserRef = useRef<boolean>(false);
+  hasUserRef.current = Boolean(user);
 
   const authFetch = useCallback(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const headers = new Headers(init.headers || {});
@@ -54,11 +56,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       headers.set('Authorization', `Bearer ${tokenRef.current}`);
     }
     headers.set('X-Requested-With', 'SmartWasteAI');
-    return fetch(input, {
+    const response = await fetch(input, {
       ...init,
       headers,
       credentials: 'include',
     });
+
+    if (response.status === 401) {
+      const reqUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.pathname
+            : input.url;
+      const isPublicAuthCheck =
+        reqUrl.includes('/api/auth/login') ||
+        reqUrl.includes('/api/auth/register') ||
+        reqUrl.includes('/api/auth/collector-register') ||
+        reqUrl.includes('/api/auth/collector-application-status') ||
+        reqUrl.includes('/api/auth/bootstrap-admin') ||
+        reqUrl.includes('/api/auth/me');
+      if (!isPublicAuthCheck && (hasUserRef.current || tokenRef.current)) {
+        tokenRef.current = null;
+        setUser(null);
+        setUnreadNotifCount(0);
+      }
+    }
+
+    return response;
   }, []);
 
   const refreshNotifCount = useCallback(async () => {
@@ -122,14 +147,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setRealtimeTick((prev) => prev + 1);
     };
 
+    source.addEventListener('connected', bump);
     source.addEventListener('bin:updated', handleBinUpdated);
     source.addEventListener('notification:new', bumpNotif);
     source.addEventListener('notification:updated', bumpNotif);
     source.addEventListener('assignment:updated', bumpNotif);
     source.addEventListener('collection:completed', bumpNotif);
     source.addEventListener('classification:created', bump);
-    source.addEventListener('complaint:updated', bump);
+    source.addEventListener('complaint:updated', bumpNotif);
     source.addEventListener('collector:availability', bump);
+    source.addEventListener('collector_application:created', bumpNotif);
+    source.addEventListener('collector_application:updated', bumpNotif);
     source.addEventListener('admin:updated', bump);
 
     return () => {

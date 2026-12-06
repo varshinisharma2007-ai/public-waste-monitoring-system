@@ -214,7 +214,35 @@ export type OperationalNotificationType =
   | 'COMPLAINT_REJECTED'
   | 'COMPLAINT_IN_PROGRESS'
   | 'COMPLAINT_COMPLETED'
-  | 'COLLECTOR_APPLICATION';
+  | 'COMPLAINT_ISSUE_REPORTED'
+  | 'COMPLAINT_CANCELLED'
+  | 'COMPLAINT_REASSIGNED'
+  | 'COLLECTOR_APPLICATION'
+  | 'COLLECTOR_APPLICATION_APPROVED'
+  | 'COLLECTOR_APPLICATION_REJECTED';
+
+export interface CollectorApplication {
+  id: string;
+  applicant_id: string;
+  applicant_name: string;
+  phone_number: string;
+  email: string | null;
+  applied_zone: string;
+  status: ApprovalStatus;
+  reviewed_by_admin_id: string | null;
+  reviewed_by_admin_name: string | null;
+  rejection_reason: string | null;
+  decision_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CollectorApplicationSummary {
+  total: number;
+  pending: number;
+  approved: number;
+  rejected: number;
+}
 
 export type NotificationPriority = 'Critical' | 'High' | 'Warning' | 'Info';
 export type NotificationStatus = 'ACTIVE' | 'RESOLVED';
@@ -276,7 +304,24 @@ export type ComplaintStatus =
   | 'Accepted'
   | 'In Progress'
   | 'Completed'
-  | 'Rejected';
+  | 'Rejected'
+  | 'Cancelled'
+  | 'Reported Issue';
+
+export interface AdminComplaintMonitoringStats {
+  total: number;
+  newSubmitted: number;
+  pendingUnassigned: number;
+  assigned: number;
+  accepted: number;
+  inProgress: number;
+  completed: number;
+  reportedIssue: number;
+  cancelled: number;
+  overdue: number;
+  availableCollectors: number;
+  busyCollectors: number;
+}
 
 export type ComplaintPriority = 'Critical' | 'High' | 'Medium' | 'Low';
 
@@ -293,6 +338,28 @@ export interface ComplaintStatusHistoryItem {
   created_at: number;
 }
 
+export type PhotoCaptureSource = 'camera' | 'gallery';
+
+export type PhotoGpsStatus =
+  | 'live_captured'
+  | 'current_location_for_gallery'
+  | 'permission_denied'
+  | 'gps_unavailable'
+  | 'not_captured';
+
+export interface PhotoGpsMetadata {
+  source: PhotoCaptureSource;
+  gpsStatus: PhotoGpsStatus;
+  gpsNote?: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  accuracyMeters: number | null;
+  capturedAt: number;
+  captureDate: string;
+  captureTime: string;
+  locationAddress: string | null;
+}
+
 export interface WasteComplaint {
   id: string;
   citizen_id: string;
@@ -304,9 +371,11 @@ export interface WasteComplaint {
   location_text: string;
   latitude: number | null;
   longitude: number | null;
+  gps_accuracy_meters?: number | null;
   zone: string;
   priority: ComplaintPriority;
   photo_data_url: string | null;
+  photo_metadata?: PhotoGpsMetadata | null;
   status: ComplaintStatus;
   assigned_collector_id: string | null;
   assigned_collector_name: string | null;

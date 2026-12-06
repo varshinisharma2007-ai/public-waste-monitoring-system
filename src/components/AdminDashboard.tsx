@@ -15,6 +15,9 @@ import {
   MonitoringMethod,
   AssignmentPriority,
   ComplaintPriority,
+  AdminComplaintMonitoringStats,
+  CollectorApplication,
+  CollectorApplicationSummary,
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { useTranslation } from '../contexts/LanguageContext';
@@ -44,6 +47,9 @@ import {
   ChevronDown,
   ChevronUp,
   UserPlus,
+  Mail,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -130,14 +136,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     unreadCriticalAlerts: 0,
   });
   const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [collectorApplications, setCollectorApplications] = useState<CollectorApplication[]>([]);
+  const [collectorAppSummary, setCollectorAppSummary] = useState<CollectorApplicationSummary>({
+    total: 0,
+    pending: 0,
+    approved: 0,
+    rejected: 0,
+  });
+  const [applicationFilter, setApplicationFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [applicationsLoading, setApplicationsLoading] = useState<boolean>(false);
+  const [applicationsError, setApplicationsError] = useState<string | null>(null);
+  const [busyApplicationId, setBusyApplicationId] = useState<string | null>(null);
+  const [rejectingAppId, setRejectingAppId] = useState<string | null>(null);
+  const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
   const [bins, setBins] = useState<RegisteredBin[]>([]);
   const [assignments, setAssignments] = useState<CollectionAssignment[]>([]);
   const [collectionHistory, setCollectionHistory] = useState<CollectionHistoryRecord[]>([]);
   const [notifications, setNotifications] = useState<OperationalNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [complaints, setComplaints] = useState<WasteComplaint[]>([]);
+  const [complaintStats, setComplaintStats] = useState<AdminComplaintMonitoringStats>({
+    total: 0,
+    newSubmitted: 0,
+    pendingUnassigned: 0,
+    assigned: 0,
+    accepted: 0,
+    inProgress: 0,
+    completed: 0,
+    reportedIssue: 0,
+    cancelled: 0,
+    overdue: 0,
+    availableCollectors: 0,
+    busyCollectors: 0,
+  });
   const [locations, setLocations] = useState<CollectionLocation[]>([]);
 
+  const [overviewLoading, setOverviewLoading] = useState<boolean>(false);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Register Bin Form State
@@ -198,46 +233,128 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newColPassword, setNewColPassword] = useState('');
   const [isCreatingCollector, setIsCreatingCollector] = useState(false);
 
-  // Complaint history drawer & priority draft per complaint
+  // Complaint history drawer, status filter, priority draft & inline cancel state
   const [expandedComplaintId, setExpandedComplaintId] = useState<string | null>(null);
+  const [complaintStatusFilter, setComplaintStatusFilter] = useState<string>('ALL');
   const [complaintPriorityDrafts, setComplaintPriorityDrafts] = useState<Record<string, ComplaintPriority>>({});
+  const [cancelDraftId, setCancelDraftId] = useState<string | null>(null);
+  const [cancelReasons, setCancelReasons] = useState<Record<string, string>>({});
+
+  const loadCollectorApplications = useCallback(async () => {
+    if (!user || user.role !== 'admin') return;
+    setApplicationsLoading(true);
+    try {
+      const res = await authFetch('/api/admin/collector-applications');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setApplicationsError(
+          data.error || `Failed to fetch collector applications (HTTP ${res.status}).`
+        );
+        return;
+      }
+      const apps: CollectorApplication[] = data.applications || [];
+      setCollectorApplications(apps);
+      setCollectorAppSummary(
+        data.summary || {
+          total: apps.length,
+          pending: apps.filter((a) => a.status === 'pending').length,
+          approved: apps.filter((a) => a.status === 'approved').length,
+          rejected: apps.filter((a) => a.status === 'rejected').length,
+        }
+      );
+      setApplicationsError(null);
+    } catch {
+      setApplicationsError('Network error while loading collector applications.');
+    } finally {
+      setApplicationsLoading(false);
+    }
+  }, [user, authFetch]);
 
   const loadOverview = useCallback(async () => {
     if (!user || user.role !== 'admin') return;
+    setOverviewLoading(true);
     try {
       const res = await authFetch('/api/admin/overview');
-      if (res.ok) {
-        const data = await res.json();
-        setKpis(
-          data.kpis || {
-            totalBins: 0,
-            activeBins: 0,
-            binsRequiringCollection: 0,
-            fullBins: 0,
-            almostFullBins: 0,
-            activeAssignments: 0,
-            completedCollections: 0,
-            offlineSensors: 0,
-            unreadCriticalAlerts: 0,
-          }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setOverviewError(
+          data.error || `Failed to load administrator overview (HTTP ${res.status}).`
         );
-        setUsers(data.users || []);
-        setBins(data.bins || []);
-        setAssignments(data.assignments || []);
-        setCollectionHistory(data.collectionHistory || []);
-        setNotifications(data.notifications || []);
-        setAuditLogs(data.auditLogs || []);
-        setComplaints(data.complaints || []);
-        setLocations(data.locations || []);
+        return;
       }
+      setOverviewError(null);
+      setKpis(
+        data.kpis || {
+          totalBins: 0,
+          activeBins: 0,
+          binsRequiringCollection: 0,
+          fullBins: 0,
+          almostFullBins: 0,
+          activeAssignments: 0,
+          completedCollections: 0,
+          offlineSensors: 0,
+          unreadCriticalAlerts: 0,
+        }
+      );
+      setComplaintStats(
+        data.complaintStats || {
+          total: 0,
+          newSubmitted: 0,
+          pendingUnassigned: 0,
+          assigned: 0,
+          accepted: 0,
+          inProgress: 0,
+          completed: 0,
+          reportedIssue: 0,
+          cancelled: 0,
+          overdue: 0,
+          availableCollectors: 0,
+          busyCollectors: 0,
+        }
+      );
+      setUsers(data.users || []);
+      const apps: CollectorApplication[] = data.collectorApplications || [];
+      setCollectorApplications(apps);
+      setCollectorAppSummary(
+        data.collectorApplicationSummary || {
+          total: apps.length,
+          pending: apps.filter((a) => a.status === 'pending').length,
+          approved: apps.filter((a) => a.status === 'approved').length,
+          rejected: apps.filter((a) => a.status === 'rejected').length,
+        }
+      );
+      setApplicationsError(null);
+      setBins(data.bins || []);
+      setAssignments(data.assignments || []);
+      setCollectionHistory(data.collectionHistory || []);
+      setNotifications(data.notifications || []);
+      setAuditLogs(data.auditLogs || []);
+      setComplaints(data.complaints || []);
+      setLocations(data.locations || []);
     } catch {
-      // transient network failure ignored until next tick
+      setOverviewError('Network error while loading administrator dashboard data.');
+    } finally {
+      setOverviewLoading(false);
     }
   }, [user, authFetch]);
 
   useEffect(() => {
     loadOverview();
   }, [loadOverview, realtimeTick]);
+
+  useEffect(() => {
+    if (activeTab === 'users') {
+      loadCollectorApplications();
+    }
+  }, [activeTab, loadCollectorApplications, realtimeTick]);
+
+  useEffect(() => {
+    if (!user || user.role !== 'admin' || activeTab !== 'users') return;
+    const interval = setInterval(() => {
+      loadCollectorApplications();
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [user, activeTab, loadCollectorApplications]);
 
   useEffect(() => {
     if (focusedComplaintId) {
@@ -289,10 +406,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const activeWorkers = users.filter(
     (u) => u.role === 'collector' && u.is_active === 1 && (u.approval_status || 'approved') === 'approved'
   );
-  const pendingCollectors = users.filter(
-    (u) => u.role === 'collector' && u.approval_status === 'pending'
-  );
   const allCollectors = users.filter((u) => u.role === 'collector');
+  const filteredCollectorApplications = collectorApplications.filter((app) =>
+    applicationFilter === 'all' ? true : app.status === applicationFilter
+  );
 
   const handleRegisterBin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -473,6 +590,74 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleApproveApplication = async (applicationId: string) => {
+    if (busyApplicationId) return;
+    setFeedback(null);
+    setBusyApplicationId(applicationId);
+    try {
+      const res = await authFetch(
+        `/api/admin/collector-applications/${encodeURIComponent(applicationId)}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || 'Failed to approve collector application.' });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Approved ${data.application?.applicant_name || 'collector'} (${data.application?.applied_zone || ''}). Account is now active and notified.`,
+        });
+        setRejectingAppId(null);
+        await Promise.all([loadOverview(), loadCollectorApplications(), refreshNotifCount()]);
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Network error while approving application.' });
+    } finally {
+      setBusyApplicationId(null);
+    }
+  };
+
+  const handleRejectApplication = async (applicationId: string) => {
+    if (busyApplicationId) return;
+    setFeedback(null);
+    setBusyApplicationId(applicationId);
+    try {
+      const reason = (rejectReasons[applicationId] || '').trim();
+      const res = await authFetch(
+        `/api/admin/collector-applications/${encodeURIComponent(applicationId)}/reject`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rejectionReason: reason }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || 'Failed to reject collector application.' });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Rejected application for ${data.application?.applicant_name || 'applicant'} and sent notification.`,
+        });
+        setRejectingAppId(null);
+        setRejectReasons((prev) => {
+          const next = { ...prev };
+          delete next[applicationId];
+          return next;
+        });
+        await Promise.all([loadOverview(), loadCollectorApplications(), refreshNotifCount()]);
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Network error while rejecting application.' });
+    } finally {
+      setBusyApplicationId(null);
+    }
+  };
+
   const handleUpdateUser = async (
     targetId: string,
     patch: {
@@ -494,7 +679,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setFeedback({ type: 'error', text: data.error || 'Failed to update user.' });
     } else {
       setFeedback({ type: 'success', text: 'User profile updated in database.' });
-      await Promise.all([loadOverview(), refreshNotifCount()]);
+      await Promise.all([loadOverview(), loadCollectorApplications(), refreshNotifCount()]);
     }
   };
 
@@ -505,7 +690,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   ) => {
     if (!collectorId) return;
     setFeedback(null);
-    const res = await authFetch(`/api/admin/complaints/${complaintId}/assign`, {
+    const res = await authFetch(`/api/admin/complaints/${encodeURIComponent(complaintId)}/assign`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ collectorId, priority }),
@@ -519,6 +704,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await Promise.all([loadOverview(), refreshNotifCount()]);
     } else {
       setFeedback({ type: 'error', text: data.error || 'Failed to assign collector.' });
+    }
+  };
+
+  const handleCancelComplaint = async (complaintId: string) => {
+    setFeedback(null);
+    const reason = (cancelReasons[complaintId] || '').trim() || 'Cancelled by municipal administrator.';
+    const res = await authFetch(`/api/admin/complaints/${encodeURIComponent(complaintId)}/cancel`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setCancelDraftId(null);
+      setFeedback({
+        type: 'success',
+        text: `Complaint ${complaintId} cancelled and parties notified.`,
+      });
+      await Promise.all([loadOverview(), refreshNotifCount()]);
+    } else {
+      setFeedback({ type: 'error', text: data.error || 'Failed to cancel complaint.' });
     }
   };
 
@@ -618,14 +824,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </button>
           <button
             type="button"
-            onClick={loadOverview}
+            onClick={() => {
+              loadOverview();
+              if (activeTab === 'users') {
+                loadCollectorApplications();
+              }
+            }}
             className="p-2.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 cursor-pointer"
             title={t('btnRefresh')}
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${overviewLoading ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
+
+      {overviewError && (
+        <div className="p-3.5 rounded-2xl border bg-rose-50 border-rose-200 text-rose-900 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{overviewError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={loadOverview}
+            className="px-3 py-1 rounded-lg bg-white border border-rose-200 text-rose-800 font-bold hover:bg-rose-100 cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {feedback && (
         <div
@@ -663,7 +890,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             label: `Assignments & History (${assignments.length})`,
             icon: Truck,
           },
-          { id: 'users' as const, label: `${t('adminTabUsers')} (${users.length})`, icon: Users },
+          {
+            id: 'users' as const,
+            label: `${t('adminTabUsers')} (${users.length})`,
+            icon: Users,
+            badge: collectorAppSummary.pending,
+          },
           {
             id: 'complaints' as const,
             label: `Complaints & Locations (${complaints.length})`,
@@ -677,6 +909,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               key={tab.id}
               type="button"
+              id={`admin-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
                 active ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
@@ -684,6 +917,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             >
               <Icon className="w-3.5 h-3.5" />
               <span>{tab.label}</span>
+              {'badge' in tab && typeof tab.badge === 'number' && tab.badge > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white font-mono text-[10px] tabular-nums">
+                  {tab.badge}
+                </span>
+              )}
             </button>
           );
         })}
@@ -734,6 +972,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
+          {/* Real-Time Complaint & Collector Operations Strip */}
+          <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Real-Time Complaint &amp; Collector Dispatch Monitoring
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Live totals computed from SQLite operational records.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('complaints')}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold self-start cursor-pointer"
+              >
+                Manage Complaints ({complaintStats.total})
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs">
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                <div className="text-[11px] text-slate-500 font-semibold">Total Complaints</div>
+                <div className="text-xl font-black font-mono text-slate-900">{complaintStats.total}</div>
+              </div>
+              <div className="p-3 rounded-2xl bg-amber-50/70 border border-amber-200">
+                <div className="text-[11px] text-amber-800 font-semibold">Unassigned / New</div>
+                <div className="text-xl font-black font-mono text-amber-800">
+                  {complaintStats.pendingUnassigned}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-blue-50/70 border border-blue-200">
+                <div className="text-[11px] text-blue-800 font-semibold">Assigned / Accepted</div>
+                <div className="text-xl font-black font-mono text-blue-800">
+                  {complaintStats.assigned + complaintStats.accepted}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-900 text-white border border-slate-900">
+                <div className="text-[11px] text-slate-300 font-semibold">In Progress</div>
+                <div className="text-xl font-black font-mono">{complaintStats.inProgress}</div>
+              </div>
+              <div className="p-3 rounded-2xl bg-emerald-50/70 border border-emerald-200">
+                <div className="text-[11px] text-emerald-800 font-semibold">Completed</div>
+                <div className="text-xl font-black font-mono text-emerald-800">
+                  {complaintStats.completed}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-orange-50/70 border border-orange-200">
+                <div className="text-[11px] text-orange-800 font-semibold">
+                  Issues / Overdue (&gt;24h)
+                </div>
+                <div className="text-xl font-black font-mono text-orange-800">
+                  {complaintStats.reportedIssue} / {complaintStats.overdue}
+                </div>
+              </div>
+            </div>
+            <div className="text-[11px] text-slate-600 flex flex-wrap gap-4 pt-1">
+              <span>
+                Available Collectors:{' '}
+                <strong className="font-mono text-emerald-700">{complaintStats.availableCollectors}</strong>
+              </span>
+              <span>
+                Busy Collectors:{' '}
+                <strong className="font-mono text-slate-800">{complaintStats.busyCollectors}</strong>
+              </span>
+              <span>
+                Cancelled: <strong className="font-mono text-slate-700">{complaintStats.cancelled}</strong>
+              </span>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Operational Notifications Panel */}
             <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-4">
@@ -775,19 +1083,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </span>
                       </div>
                       <p className="text-slate-700">{n.message}</p>
-                      <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 gap-2">
                         <span className="font-mono tabular-nums">
                           {new Date(n.created_at).toLocaleString()}
                         </span>
-                        {!n.is_read && (
-                          <button
-                            type="button"
-                            onClick={() => handleMarkNotificationRead(n.id)}
-                            className="text-emerald-700 font-bold hover:underline cursor-pointer"
-                          >
-                            Mark read
-                          </button>
-                        )}
+                        <div className="flex items-center gap-2.5">
+                          {!n.is_read && (
+                            <button
+                              type="button"
+                              onClick={() => handleMarkNotificationRead(n.id)}
+                              className="text-emerald-700 font-bold hover:underline cursor-pointer"
+                            >
+                              Mark read
+                            </button>
+                          )}
+                          {n.complaint_id && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!n.is_read) await handleMarkNotificationRead(n.id);
+                                setActiveTab('complaints');
+                                setExpandedComplaintId(n.complaint_id);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer"
+                            >
+                              Open Complaint
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -1704,49 +2027,256 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </form>
             )}
 
-            {/* Pending Collector Approval Queue */}
-            {pendingCollectors.length > 0 && (
-              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-3 text-xs">
-                <div className="font-bold text-amber-900">
-                  Pending Collector Onboarding Applications ({pendingCollectors.length})
+            {/* Dedicated Collector Applications Section */}
+            <div
+              id="admin-collector-applications-section"
+              className="rounded-2xl border border-slate-200 bg-slate-50/70 p-5 space-y-4 text-xs"
+            >
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 pb-3.5">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <ClipboardList className="w-4 h-4 text-emerald-700" />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Collector Applications ({collectorAppSummary.total})
+                    </h3>
+                    {collectorAppSummary.pending > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[10px]">
+                        {collectorAppSummary.pending} Pending Review
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Review collector onboarding applications, approve eligible municipal collectors, or decline with a reason.
+                  </p>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {pendingCollectors.map((pc) => (
-                    <div
-                      key={pc.id}
-                      className="p-3.5 rounded-xl bg-white border border-amber-200 flex items-center justify-between gap-3"
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    id="btn-refresh-collector-apps"
+                    onClick={loadCollectorApplications}
+                    disabled={applicationsLoading}
+                    className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${applicationsLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  {(
+                    [
+                      { id: 'all', label: `All (${collectorAppSummary.total})` },
+                      { id: 'pending', label: `Pending (${collectorAppSummary.pending})` },
+                      { id: 'approved', label: `Approved (${collectorAppSummary.approved})` },
+                      { id: 'rejected', label: `Rejected (${collectorAppSummary.rejected})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      id={`collector-apps-filter-${tab.id}`}
+                      onClick={() => setApplicationFilter(tab.id)}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                        applicationFilter === tab.id
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
                     >
-                      <div>
-                        <div className="font-bold text-slate-900">{pc.full_name}</div>
-                        <div className="font-mono text-slate-500">
-                          {pc.phone_number} · {pc.assigned_zone}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleUpdateUser(pc.id, { approvalStatus: 'approved', isActive: true })
-                          }
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleUpdateUser(pc.id, { approvalStatus: 'rejected', isActive: false })
-                          }
-                          className="px-3 py-1.5 rounded-lg border border-rose-300 text-rose-700 hover:bg-rose-50 font-bold cursor-pointer"
-                        >
-                          Reject
-                        </button>
-                      </div>
-                    </div>
+                      {tab.label}
+                    </button>
                   ))}
                 </div>
               </div>
-            )}
+
+              {applicationsError && (
+                <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-900 text-xs flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{applicationsError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadCollectorApplications}
+                    className="px-3 py-1 rounded-lg bg-white border border-rose-200 text-rose-800 font-bold hover:bg-rose-100 cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {applicationsLoading && collectorApplications.length === 0 ? (
+                <div className="p-8 rounded-2xl border border-slate-200 bg-white text-center space-y-2">
+                  <RefreshCw className="w-5 h-5 text-emerald-600 animate-spin mx-auto" />
+                  <p className="text-xs font-semibold text-slate-700">
+                    Loading collector applications from database...
+                  </p>
+                </div>
+              ) : filteredCollectorApplications.length === 0 ? (
+                <div className="p-8 rounded-2xl border border-dashed border-slate-300 bg-white text-center space-y-1.5">
+                  <ClipboardList className="w-6 h-6 text-slate-300 mx-auto" />
+                  <p className="text-xs font-semibold text-slate-700">
+                    {applicationFilter === 'all'
+                      ? 'No collector applications recorded yet.'
+                      : `No ${applicationFilter} collector applications.`}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    When new applicants apply through the Collector Login &amp; Onboarding portal, their applications appear here in real time.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredCollectorApplications.map((app) => {
+                    const isPending = app.status === 'pending';
+                    const isApproved = app.status === 'approved';
+                    const isBusy = busyApplicationId === app.id;
+                    const isRejectOpen = rejectingAppId === app.id;
+
+                    return (
+                      <div
+                        key={app.id}
+                        id={`collector-application-${app.id}`}
+                        className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3"
+                      >
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                          <div className="space-y-1.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-bold text-slate-900">
+                                {app.applicant_name}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide border ${
+                                  isPending
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : isApproved
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : 'bg-rose-50 text-rose-800 border-rose-200'
+                                }`}
+                              >
+                                {app.status === 'pending'
+                                  ? 'Pending'
+                                  : app.status === 'approved'
+                                    ? 'Approved'
+                                    : 'Rejected'}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400">
+                                {app.id}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                              <span className="font-mono font-semibold text-slate-800">
+                                {app.phone_number}
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <Mail className="w-3.5 h-3.5 text-slate-400" />
+                                <span>{app.email || 'No email provided'}</span>
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                                <span className="font-semibold text-slate-800">
+                                  Zone: {app.applied_zone}
+                                </span>
+                              </span>
+                              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-500">
+                                <Clock className="w-3.5 h-3.5 text-slate-400" />
+                                <span>Applied: {new Date(app.created_at).toLocaleString()}</span>
+                              </span>
+                            </div>
+
+                            {!isPending && (
+                              <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-3 pt-0.5">
+                                {app.decision_at && (
+                                  <span className="font-mono">
+                                    Reviewed: {new Date(app.decision_at).toLocaleString()}
+                                  </span>
+                                )}
+                                {app.reviewed_by_admin_name && (
+                                  <span>By: {app.reviewed_by_admin_name}</span>
+                                )}
+                              </div>
+                            )}
+
+                            {app.status === 'rejected' && app.rejection_reason && (
+                              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs">
+                                <span className="font-bold">Rejection Reason: </span>
+                                <span>{app.rejection_reason}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {isPending && (
+                            <div className="flex items-center gap-2 shrink-0 self-start md:self-center">
+                              <button
+                                type="button"
+                                id={`btn-approve-app-${app.id}`}
+                                disabled={isBusy}
+                                onClick={() => handleApproveApplication(app.id)}
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>{isBusy ? 'Processing...' : 'APPROVE'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                id={`btn-reject-app-${app.id}`}
+                                disabled={isBusy}
+                                onClick={() =>
+                                  setRejectingAppId((prev) => (prev === app.id ? null : app.id))
+                                }
+                                className="px-4 py-2 rounded-xl border border-rose-300 bg-white hover:bg-rose-50 text-rose-700 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                                <span>REJECT</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {isPending && isRejectOpen && (
+                          <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2.5">
+                            <label className="block text-[11px] font-bold text-rose-900">
+                              Rejection Reason (optional — sent to applicant notification)
+                            </label>
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                type="text"
+                                id={`input-reject-reason-${app.id}`}
+                                value={rejectReasons[app.id] || ''}
+                                onChange={(e) =>
+                                  setRejectReasons((prev) => ({
+                                    ...prev,
+                                    [app.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="e.g. Zone staffing currently full or incomplete credentials"
+                                maxLength={500}
+                                className="flex-1 px-3 py-2 rounded-xl border border-rose-200 bg-white text-xs text-slate-900"
+                              />
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  id={`btn-confirm-reject-app-${app.id}`}
+                                  disabled={isBusy}
+                                  onClick={() => handleRejectApplication(app.id)}
+                                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                                >
+                                  {isBusy ? 'Rejecting...' : 'Confirm Reject'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRejectingAppId(null)}
+                                  className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 font-bold text-xs cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {/* Collector Live Performance Summary */}
             {allCollectors.length > 0 && (
@@ -1939,166 +2469,359 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TAB 5: CITIZEN COMPLAINTS & COLLECTION LOCATIONS */}
       {activeTab === 'complaints' && (
         <div className="space-y-6">
-          <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-4">
-            <h2 className="text-lg font-bold text-slate-900">
-              {t('adminTabComplaints')} ({complaints.length})
-            </h2>
+          {/* Monitoring Metrics Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+            <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
+              <div className="text-slate-500 font-semibold">Total</div>
+              <div className="text-2xl font-black font-mono text-slate-900">{complaintStats.total}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-amber-200 p-3.5">
+              <div className="text-amber-800 font-semibold">New / Unassigned</div>
+              <div className="text-2xl font-black font-mono text-amber-800">
+                {complaintStats.newSubmitted} / {complaintStats.pendingUnassigned}
+              </div>
+            </div>
+            <div className="bg-white rounded-2xl border border-blue-200 p-3.5">
+              <div className="text-blue-800 font-semibold">Assigned / Accepted</div>
+              <div className="text-2xl font-black font-mono text-blue-800">
+                {complaintStats.assigned} / {complaintStats.accepted}
+              </div>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
+              <div className="text-slate-700 font-semibold">In Progress</div>
+              <div className="text-2xl font-black font-mono text-slate-900">{complaintStats.inProgress}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-emerald-200 p-3.5">
+              <div className="text-emerald-800 font-semibold">Completed</div>
+              <div className="text-2xl font-black font-mono text-emerald-700">{complaintStats.completed}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-orange-200 p-3.5">
+              <div className="text-orange-800 font-semibold">Issues / Overdue</div>
+              <div className="text-2xl font-black font-mono text-orange-700">
+                {complaintStats.reportedIssue} / {complaintStats.overdue}
+              </div>
+            </div>
+          </div>
 
-            {complaints.length === 0 ? (
+          <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  {t('adminTabComplaints')} ({complaints.length})
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Collectors: {complaintStats.availableCollectors} available · {complaintStats.busyCollectors} busy
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'ALL', label: `All (${complaints.length})` },
+                  { id: 'Submitted', label: `New (${complaintStats.newSubmitted})` },
+                  { id: 'Assigned', label: `Assigned (${complaintStats.assigned})` },
+                  { id: 'Accepted', label: `Accepted (${complaintStats.accepted})` },
+                  { id: 'In Progress', label: `In Progress (${complaintStats.inProgress})` },
+                  { id: 'Reported Issue', label: `Issues (${complaintStats.reportedIssue})` },
+                  { id: 'Completed', label: `Completed (${complaintStats.completed})` },
+                  { id: 'Cancelled', label: `Cancelled (${complaintStats.cancelled})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setComplaintStatusFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                      complaintStatusFilter === f.id
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {complaints.filter((c) =>
+              complaintStatusFilter === 'ALL' ? true : c.status === complaintStatusFilter
+            ).length === 0 ? (
               <p className="text-xs text-slate-500 py-6 text-center">{t('citizenNoComplaints')}</p>
             ) : (
               <div className="space-y-3">
-                {complaints.map((c) => {
-                  const isExpanded = expandedComplaintId === c.id;
-                  const draftPrio = complaintPriorityDrafts[c.id] || c.priority || 'Medium';
+                {complaints
+                  .filter((c) =>
+                    complaintStatusFilter === 'ALL' ? true : c.status === complaintStatusFilter
+                  )
+                  .map((c) => {
+                    const isExpanded = expandedComplaintId === c.id;
+                    const draftPrio = complaintPriorityDrafts[c.id] || c.priority || 'Medium';
 
-                  return (
-                    <div
-                      key={c.id}
-                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3 text-xs"
-                    >
-                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                        <div className="flex items-start gap-3.5 min-w-0">
-                          {c.photo_data_url && (
-                            <img
-                              src={c.photo_data_url}
-                              alt={c.title}
-                              className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
-                            />
-                          )}
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-mono font-bold text-slate-900">{c.id}</span>
-                              <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-bold text-slate-800">
-                                {c.status}
-                              </span>
-                              <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-bold text-slate-700">
-                                Priority: {c.priority || 'Medium'}
-                              </span>
-                            </div>
-                            <div className="text-sm font-bold text-slate-900">{c.title}</div>
-                            <div className="text-slate-600">
-                              {c.citizen_name} ({c.citizen_phone}) · {c.waste_category} · {c.location_text} ({c.zone})
-                            </div>
-                            {c.rejected_reason && (
-                              <div className="text-rose-700 font-semibold">
-                                Previous decline note: {c.rejected_reason}
-                              </div>
+                    return (
+                      <div
+                        key={c.id}
+                        className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3 text-xs"
+                      >
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                          <div className="flex items-start gap-3.5 min-w-0">
+                            {c.photo_data_url && (
+                              <img
+                                src={c.photo_data_url}
+                                alt={c.title}
+                                className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                              />
                             )}
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-mono font-bold text-slate-900">{c.id}</span>
+                                <span
+                                  className={`px-2 py-0.5 rounded border font-bold ${
+                                    c.status === 'Completed'
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                      : c.status === 'In Progress'
+                                        ? 'bg-slate-900 border-slate-900 text-white'
+                                        : c.status === 'Reported Issue'
+                                          ? 'bg-orange-50 border-orange-200 text-orange-800'
+                                          : c.status === 'Cancelled'
+                                            ? 'bg-slate-200 border-slate-300 text-slate-700'
+                                            : c.status === 'Assigned'
+                                              ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                              : c.status === 'Accepted'
+                                                ? 'bg-blue-50 border-blue-200 text-blue-800'
+                                                : 'bg-white border-slate-200 text-slate-800'
+                                  }`}
+                                >
+                                  {c.status}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-bold text-slate-700">
+                                  Priority: {c.priority || 'Medium'}
+                                </span>
+                              </div>
+                              <div className="text-sm font-bold text-slate-900">{c.title}</div>
+                              <div className="text-slate-600">
+                                {c.citizen_name} ({c.citizen_phone}) · {c.waste_category} · {c.location_text} ({c.zone})
+                              </div>
+                              {c.latitude !== null && c.longitude !== null && (
+                                <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                  GPS: {c.latitude.toFixed(6)}, {c.longitude.toFixed(6)}
+                                  {c.gps_accuracy_meters !== null && c.gps_accuracy_meters !== undefined
+                                    ? ` (±${Number(c.gps_accuracy_meters).toFixed(1)}m)`
+                                    : ''}
+                                </div>
+                              )}
+                              {c.assigned_collector_name && (
+                                <div className="text-slate-700 font-semibold">
+                                  Assigned Collector: {c.assigned_collector_name} ({c.assigned_collector_phone})
+                                </div>
+                              )}
+                              {c.rejected_reason && (
+                                <div
+                                  className={`font-semibold ${
+                                    c.status === 'Reported Issue' ? 'text-orange-800' : 'text-rose-700'
+                                  }`}
+                                >
+                                  {c.status === 'Reported Issue'
+                                    ? `Field issue note: ${c.rejected_reason}`
+                                    : c.status === 'Cancelled'
+                                      ? `Cancellation note: ${c.rejected_reason}`
+                                      : `Previous decline note: ${c.rejected_reason}`}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {!['Completed', 'Cancelled'].includes(c.status) && (
+                              <>
+                                <select
+                                  value={draftPrio}
+                                  onChange={(e) =>
+                                    setComplaintPriorityDrafts((prev) => ({
+                                      ...prev,
+                                      [c.id]: e.target.value as ComplaintPriority,
+                                    }))
+                                  }
+                                  aria-label="Priority"
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                                >
+                                  <option value="Low">Low</option>
+                                  <option value="Medium">Medium</option>
+                                  <option value="High">High</option>
+                                  <option value="Critical">Critical</option>
+                                </select>
+                                <select
+                                  value={c.assigned_collector_id || ''}
+                                  onChange={(e) => handleAssignComplaint(c.id, e.target.value, draftPrio)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                                >
+                                  <option value="">
+                                    {c.assigned_collector_id ? 'Reassign Collector...' : t('adminSelectCollector')}
+                                  </option>
+                                  {activeWorkers.map((col) => {
+                                    const activeCount = complaints.filter(
+                                      (comp) =>
+                                        comp.assigned_collector_id === col.id &&
+                                        ['Assigned', 'Accepted', 'In Progress', 'Reported Issue'].includes(
+                                          comp.status
+                                        )
+                                    ).length;
+                                    return (
+                                      <option key={col.id} value={col.id}>
+                                        {col.full_name} ({col.assigned_zone}) · {activeCount} active ·{' '}
+                                        {col.is_available ? 'Avail' : 'Busy'}
+                                      </option>
+                                    );
+                                  })}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCancelDraftId((prev) => (prev === c.id ? null : c.id))
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-rose-300 text-rose-700 hover:bg-rose-50 font-bold cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            )}
+                            {c.status === 'Completed' && (
+                              <span className="text-emerald-700 font-bold">
+                                Collected by {c.assigned_collector_name}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setExpandedComplaintId(isExpanded ? null : c.id)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                              <span>Details</span>
+                            </button>
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {c.status !== 'Completed' && (
-                            <>
-                              <select
-                                value={draftPrio}
-                                onChange={(e) =>
-                                  setComplaintPriorityDrafts((prev) => ({
-                                    ...prev,
-                                    [c.id]: e.target.value as ComplaintPriority,
-                                  }))
-                                }
-                                aria-label="Priority"
-                                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                        {cancelDraftId === c.id && !['Completed', 'Cancelled'].includes(c.status) && (
+                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                            <input
+                              type="text"
+                              value={cancelReasons[c.id] || ''}
+                              onChange={(e) =>
+                                setCancelReasons((prev) => ({ ...prev, [c.id]: e.target.value }))
+                              }
+                              placeholder="Reason for cancellation (e.g. Duplicate report, invalid address)..."
+                              className="flex-1 px-3 py-1.5 rounded-lg border border-rose-300 bg-white text-xs"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleCancelComplaint(c.id)}
+                                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
                               >
-                                <option value="Low">Low</option>
-                                <option value="Medium">Medium</option>
-                                <option value="High">High</option>
-                                <option value="Critical">Critical</option>
-                              </select>
-                              <select
-                                value={c.assigned_collector_id || ''}
-                                onChange={(e) => handleAssignComplaint(c.id, e.target.value, draftPrio)}
-                                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                                Confirm Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCancelDraftId(null)}
+                                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold cursor-pointer"
                               >
-                                <option value="">{t('adminSelectCollector')}</option>
-                                {activeWorkers.map((col) => (
-                                  <option key={col.id} value={col.id}>
-                                    {col.full_name} ({col.assigned_zone})
-                                  </option>
-                                ))}
-                              </select>
-                            </>
-                          )}
-                          {c.status === 'Completed' && (
-                            <span className="text-emerald-700 font-bold">
-                              Collected by {c.assigned_collector_name}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setExpandedComplaintId(isExpanded ? null : c.id)}
-                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-bold inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                            <span>Details</span>
-                          </button>
-                        </div>
-                      </div>
+                                Keep
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
-                      {isExpanded && (
-                        <div className="pt-3 border-t border-slate-200 space-y-3">
-                          {c.description && <p className="text-slate-700">{c.description}</p>}
-                          {(c.before_photo_url || c.completion_photo_url) && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              {c.before_photo_url && (
-                                <div className="space-y-1">
-                                  <span className="text-[10px] font-bold uppercase text-slate-500">
-                                    Before Pickup Proof
+                        {isExpanded && (
+                          <div className="pt-3 border-t border-slate-200 space-y-3">
+                            {c.description && <p className="text-slate-700">{c.description}</p>}
+                            {c.photo_metadata && (
+                              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1 text-[11px]">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-slate-900">
+                                    Photo Metadata:{' '}
+                                    {c.photo_metadata.source === 'camera'
+                                      ? 'Live Camera Capture'
+                                      : 'Gallery Photo'}
                                   </span>
-                                  <img
-                                    src={c.before_photo_url}
-                                    alt="Before pickup"
-                                    className="w-full h-36 object-cover rounded-xl border border-slate-200 bg-white"
-                                  />
-                                </div>
-                              )}
-                              {c.completion_photo_url && (
-                                <div className="space-y-1">
-                                  <span className="text-[10px] font-bold uppercase text-emerald-700">
-                                    After Pickup Proof
+                                  <span className="font-mono text-slate-500">
+                                    {c.photo_metadata.captureDate} · {c.photo_metadata.captureTime}
                                   </span>
-                                  <img
-                                    src={c.completion_photo_url}
-                                    alt="After pickup"
-                                    className="w-full h-36 object-cover rounded-xl border border-emerald-200 bg-white"
-                                  />
                                 </div>
-                              )}
-                            </div>
-                          )}
-                          {c.completion_notes && (
-                            <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-slate-700">
-                              Completion notes: {c.completion_notes}
-                            </div>
-                          )}
-                          {c.status_history && c.status_history.length > 0 && (
-                            <div className="space-y-1.5">
-                              <div className="font-bold text-slate-800">Audit Timeline</div>
-                              {c.status_history.map((h) => (
-                                <div
-                                  key={h.id}
-                                  className="flex items-start justify-between gap-2 text-[11px] bg-white p-2 rounded-lg border border-slate-200"
-                                >
-                                  <div>
-                                    <span className="font-bold text-slate-900">{h.new_status}</span>
-                                    {' · '}
-                                    <span>{h.changed_by_name || h.changed_by_role}</span>
-                                    {h.notes ? ` — ${h.notes}` : ''}
+                                {c.photo_metadata.latitude !== null && c.photo_metadata.longitude !== null ? (
+                                  <div className="font-mono text-emerald-800 tabular-nums">
+                                    Photo GPS: {c.photo_metadata.latitude.toFixed(6)},{' '}
+                                    {c.photo_metadata.longitude.toFixed(6)}
+                                    {c.photo_metadata.accuracyMeters !== null
+                                      ? ` (±${c.photo_metadata.accuracyMeters.toFixed(1)}m)`
+                                      : ''}
                                   </div>
-                                  <span className="font-mono text-[10px] text-slate-400 whitespace-nowrap">
-                                    {new Date(h.created_at).toLocaleString()}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                                ) : (
+                                  <div className="text-amber-800">
+                                    {c.photo_metadata.gpsNote || 'GPS tagging unavailable for this photo.'}
+                                  </div>
+                                )}
+                                {c.photo_metadata.locationAddress && (
+                                  <div className="text-slate-600">
+                                    Tagged Address: {c.photo_metadata.locationAddress}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {(c.before_photo_url || c.completion_photo_url) && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {c.before_photo_url && (
+                                  <div className="space-y-1">
+                                    <span className="text-[10px] font-bold uppercase text-slate-500">
+                                      Before Pickup Proof
+                                    </span>
+                                    <img
+                                      src={c.before_photo_url}
+                                      alt="Before pickup"
+                                      className="w-full h-36 object-cover rounded-xl border border-slate-200 bg-white"
+                                    />
+                                  </div>
+                                )}
+                                {c.completion_photo_url && (
+                                  <div className="space-y-1">
+                                    <span className="text-[10px] font-bold uppercase text-emerald-700">
+                                      After Pickup Proof
+                                    </span>
+                                    <img
+                                      src={c.completion_photo_url}
+                                      alt="After pickup"
+                                      className="w-full h-36 object-cover rounded-xl border border-emerald-200 bg-white"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {c.completion_notes && (
+                              <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-slate-700">
+                                Completion notes: {c.completion_notes}
+                              </div>
+                            )}
+                            {c.status_history && c.status_history.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="font-bold text-slate-800">Audit Timeline</div>
+                                {c.status_history.map((h) => (
+                                  <div
+                                    key={h.id}
+                                    className="flex items-start justify-between gap-2 text-[11px] bg-white p-2 rounded-lg border border-slate-200"
+                                  >
+                                    <div>
+                                      <span className="font-bold text-slate-900">{h.new_status}</span>
+                                      {' · '}
+                                      <span>{h.changed_by_name || h.changed_by_role}</span>
+                                      {h.notes ? ` — ${h.notes}` : ''}
+                                    </div>
+                                    <span className="font-mono text-[10px] text-slate-400 whitespace-nowrap">
+                                      {new Date(h.created_at).toLocaleString()}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             )}
           </div>

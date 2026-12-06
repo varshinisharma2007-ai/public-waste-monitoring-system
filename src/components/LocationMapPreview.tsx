@@ -30,8 +30,8 @@ export const LocationMapPreview: React.FC<LocationMapPreviewProps> = ({
   const bbox = `${(lng - delta).toFixed(5)},${(lat - delta).toFixed(5)},${(lng + delta).toFixed(5)},${(lat + delta).toFixed(5)}`;
   const osmUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(bbox)}&layer=mapnik&marker=${lat.toFixed(5)},${lng.toFixed(5)}`;
   const navUrl = hasValidCoords
-    ? `https://www.google.com/maps/dir/?api=1&destination=${lat.toFixed(6)},${lng.toFixed(6)}`
-    : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(locationText)}`;
+    ? `https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=%3B${lat.toFixed(6)}%2C${lng.toFixed(6)}#map=17/${lat.toFixed(6)}/${lng.toFixed(6)}`
+    : `https://www.openstreetmap.org/search?query=${encodeURIComponent(locationText)}`;
 
   return (
     <div className="rounded-2xl border border-slate-200 overflow-hidden bg-slate-50">
